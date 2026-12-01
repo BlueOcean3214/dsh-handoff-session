@@ -104,13 +104,10 @@ const ctx = {
   },
   logger: { warn() {} },
   sessionProjections: {
-    register(definition) {
+    async register(definition) {
       projection = definition
-      return () => {}
-    },
-    stateOf(_session, key) {
-      assert.equal(key, 'sessionHandoffPressure')
-      return state
+      assert.equal(definition.key, 'sessionHandoffPressure')
+      return { stateOf: seen => { assert.equal(seen, session); return state } }
     },
   },
   systemPrompt: {
@@ -185,7 +182,7 @@ const ctx = {
   },
 }
 
-apply(ctx, {})
+await apply(ctx, {})
 assert.ok(projection, 'projection registered')
 assert.ok(tool, 'tool registered')
 assert.ok(policySection, 'policy section registered')
@@ -235,13 +232,18 @@ const pressure = pressureContext.text({ agent: { session } })
 assert.match(pressure, /<session-pressure /)
 assert.match(pressure, /turn="22"/)
 assert.match(pressure, /step="677"/)
+assert.match(pressure, /context="24\.375%"/)
 assert.match(pressure, /level: recommended/)
 assert.match(pressure, /handoff: recommended/)
 assert.match(pressure, /cache_read="98%"/)
 
 const policy = policySection.text
 assert.match(policy, /session_handoff/)
-assert.match(policy, /recommended at turn 20/)
+assert.match(policy, /latest `<session-pressure>`/)
+assert.doesNotMatch(policy, /recommended at turn/)
+assert.match(pressure, /watch at turn>=10, step>=250, context>=40%/)
+assert.match(pressure, /recommended at turn>=20, step>=500, context>=60%/)
+assert.match(pressure, /urgent at turn>=30, step>=900, context>=85%/)
 
 // Exercise the full handoff.
 const result = await tool.execute(
@@ -480,7 +482,7 @@ workspaces.pop()
       },
     },
   }
-  apply(bare, {})
+  await apply(bare, {})
   assert.equal(typeof compatTool?.execute, 'function')
   assert.ok(warnings.some((line) => /sessionProjections/.test(line)), `expected a projection warning, got ${JSON.stringify(warnings)}`)
   await assert.rejects(
