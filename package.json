@@ -28,6 +28,10 @@
     "README.md",
     "market/index.json"
   ],
+  "scripts": {
+    "test": "node selftest.mjs && node client-selftest.mjs && node threshold-client-selftest.mjs",
+    "test:runtime": "node --test tests/runtime-settings.test.mjs"
+  },
   "publishConfig": {
     "access": "public"
   },
@@ -54,5 +58,8 @@
   "homepage": "https://github.com/BlueOcean3214/dsh-handoff-session#readme",
   "bugs": {
     "url": "https://github.com/BlueOcean3214/dsh-handoff-session/issues"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
   }
 }

@@ -22,15 +22,21 @@ DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，
 dsh plugin add dsh-handoff-session
 ```
 
-装本地开发副本：在 DSH 里用 Plugin Manager 安装这个目录（绝对路径）：
+### 本地试装与回退（DSH 0.2.2-rc.5）
 
-```
-C:\Users\Santuo\Desktop\chajian
-```
+1. 在仓库目录运行 `npm ci --ignore-scripts`。插件没有构建步骤。本地源码可能与 npm 上同版本的发布包不同，试装时请使用本地目录。
+2. 在**独立测试 profile** 试装。例如在安装了本机 DSH 命令的 PowerShell 中，用下面两行启动一个全新的 Web profile，并打开它打印的地址。`--from-default-profile` 会重置同名 profile，**只在新名称首次创建时使用**；之后在同一终端用 `dsh --profile $p` 重启。
 
-对应调用是 `plugin_manager` 的 `install_bundle`，`target` 传上面的目录。安装后 `list_plugins` 里应出现 `Session Handoff / 会话交接`。
+   ```powershell
+   $p = "handoff-qa-$([guid]::NewGuid().ToString('N'))"
+   dsh --profile $p --from-default-profile web
+   ```
 
-> 这个包是 Host + Client bundle，没有构建步骤。Host 半负责投影、提示和工具；Client 半是输入框下方的“会话交接”文字按钮，用一个投影读取压力，不依赖 Host RPC。装好后刷新一次 Web 页面，Client 半才会进入页面。
+3. 在**测试窗口**选「插件 → 添加插件」，填当前仓库的绝对路径，安装后选「立即启用」。若管理器提示需重启，仅重启该测试 profile，再刷新页面。打开「会话交接 → 阈值设置」；全新 profile 使用插件默认值，不会自动复制日常 profile 的个人阈值。
+4. **切换已有安装的来源**：这影响该 profile 的全部会话。先记录原插件来源和九项实际值，若改过已安装包内的 patch，另备份修改过的包。管理器不允许同名包叠装时，先卸载旧包再添加目标来源；若提示正在使用，按管理器指引停用、重启该 profile 后再卸载。切换完成后刷新并核对实际值，需要时仅在新面板补回九项。此后只改阈值无需重启。
+5. **回退**：独立试装只需退出测试 profile，日常 profile 无需回退。在确实替换过的 profile 里，若也要还原阈值，先用新面板还原记录的值并保存。再卸载本地包、添加原来的确切来源（如 npm 的 `dsh-handoff-session@0.9.3`，或备份的定制目录），启用、重启并刷新。换回旧代码本身**不会撤销**保存在 profile 中的阈值，不要用旧 YAML 覆盖整个 profile。
+
+> Host 提供压力投影、提示和工具。Client 在输入框下方读取投影；阈值编辑另走 DSH 的设置接口。
 >
 > 刷新请在 DeepSeek Harness 桌面窗口里做（Ctrl+R），或使用 `dsh web` 打印的带 token 地址。直接打开裸的 `http://127.0.0.1:<port>` 会返回 401 `dsh web authentication required`，这不是插件的问题。
 
@@ -107,7 +113,12 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 ## 配置
 
-配置在 `cordis.patch.yml` 的 `config` 里。改完把 bundle 关掉再打开（`plugin_manager` 的 `set_bundle`），Host 会重新读取包内 patch；只改 JS 不会热更新 Host 半。
+基础值来自 bundle patch；已有 `session-handoff` 配置继续使用下表中的键，无需迁移。**阈值的日常修改请用面板**，不用改包内 YAML，也不用停用插件。
+
+- 打开输入框下方的「会话交接 → 阈值设置」。表单读取当前 profile 实际生效值；默认显示三项「建议」，展开「高级」可编辑对应的「观察」与「紧急」。
+- 轮数、步数用非负安全整数；上下文填 0 到 100 的百分数（`85` 存为 `0.85`）。每组都须满足「观察 ≤ 建议 ≤ 紧急」，允许相等，同时命中时取更紧急的等级。错误直接显示在字段旁，不会替你改数。
+- 只有点「保存」才会写入。客户端只提交改动的键，随同打开草稿时的版本，一次交给 DSH 的 `settings.update`。其他配置不变。保存成功后，已打开的面板会更新，下次模型请求按新阈值计算；不依赖浏览器存储，重启仍有效。
+- 保存失败或另一窗口先保存时，保留当前草稿并说明原因，不会自动覆盖。冲突时先记下仍想保留的输入，再选择放弃草稿并读取最新值，核对后重新编辑。若 profile 不可写、服务不可用或该条目不能由 DSH 设置管理，面板提示原因，不会退回到写文件。
 
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
@@ -161,14 +172,26 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 ## 兼容性
 
-- `package.json` 声明 `engines.dsh: ">=0.2.0-rc.2 <0.3.0-0"`、`engines.node: ">=20"`；开发与真机验证用的是 DSH 桌面版 `0.2.1-rc.3`。DSH 1.0 或 0.3 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下，而不是装上去再炸宿主。
+- `package.json` 声明 `engines.dsh: ">=0.2.0-rc.2 <0.3.0-0"`、`engines.node: ">=20"`；原版本的桌面验证使用 `0.2.1-rc.3`；本分支的阈值设置已在 `0.2.2-rc.5` 的真实 Host 和隔离 profile 上验证，桌面布局需另行验收。DSH 1.0 或 0.3 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下，而不是装上去再炸宿主。
 - 插件激活只硬依赖 `tools` 与 `systemPrompt` 两个服务；其余服务（`sessionProjections` / `sessionController` / `sessionQuery` / `sessionPersistence` / `subagents` / `workspaceRegistry` / `agentPresets`）都是可选解析（`ctx.get()` 优先，取不到再回落到同名属性）。
 - 可选服务缺失时的降级行为：没有 `sessionProjections` → 压力投影不注册，面板与 `<session-pressure>` 保持空，Host 日志有一条 warning，不影响其它插件；没有 `subagents` → 交接照常，文档里不出现子智能体小节；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用。
 - 唯一硬失败是 `sessionController`（`create` / `prompt`）：没有它就无法开新会话，工具会直接报错并说明“这个 DSH 版本还没被支持”，且在任何写盘之前失败，不会留下半份交接文档。
 - Client 半只硬依赖 `slots`；`conversation.composer.dock` 槽不存在时状态栏不显示，Host 侧交接仍然可用。
 - 报兼容问题时请附上 DSH 版本（桌面版看 `关于`，或读 `%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 里的 `desktopVersion`）和插件版本。
 
-## 已验证
+## 本地验证阈值设置
+
+在仓库目录运行：
+
+```bash
+npm ci --ignore-scripts
+npm test
+npm run test:runtime
+```
+
+`npm test` 包括原有 Host / Client 回归和双窗口面板交互测试。`test:runtime` 必须在能访问 DSH **0.2.2-rc.5** 的环境里运行：`DSH_INSTALL_DIR` 指向该版本的 `@deepseek-ai/dsh` 包目录；若位于 Desktop 的 `app.asar`，`DSH_NODE_EXECUTABLE` 指向 Desktop 的 Electron 可执行文件。DSH 启动的 shell 通常已设置这两项。测试建立临时 profile，运行真实的设置控制器、配置校验、投影、请求上下文刷新，再用第二个进程验证重启；不调用模型，不安装到日常 profile。交互测试不代替真实桌面布局验收。
+
+## 原版本的验证记录
 - `node --check index.js` 通过，`node selftest.mjs` 输出 `selftest: ok`。
 - `node --check client.js` 通过，`node client-selftest.mjs` 输出 `client selftest: ok`（用假 React/模块加载器渲染折叠态、展开态、已交接态和无投影态）。
 - bundle 已用 `plugin_manager install_bundle` 安装到 `desktop` profile，Host 激活成功；实时运行时上下文里能看到 `<session-pressure ...>`，`context_tokens` 为完整 prompt（含缓存命中），`cache_read` 为合理百分比。
@@ -207,7 +230,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 3. 点开“会话交接”面板，在“下个会话模式”下拉里能看到本机全部 preset（默认 profile 是 `Standard` / `PTC` / `极简` / `创造`，镜像里标 `· 默认` 的那个是当前默认 preset）；选“创造模式”再点“现在交接”，新会话的 Agent 预设应是 `cordis`（交接文档头部的“Agent 预设”一行会写着它）；面板里选“继承当前模式”时，新会话与旧会话模式一致。下拉框只在 Host 读到了 preset 列表时出现，为空时整行隐藏、交接仍可用。
 4. 交接完成后界面应自动切到新会话（`autoOpenNewSession: false` 时留在原地，状态栏出现“打开新会话”）；手动点状态栏的“打开新会话”也应能切过去。
 5. 在新会话里追一句“上一轮那个命令的完整输出是什么”，它应该去 `grep` 转录文件，而不是说“看不到旧对话”。
-6. 把阈值临时调低（例如 `turnsSoft: 1`）可以看到“会话交接”四个字从次要色变成警告色，`<session-pressure>` 也同步变化。
+6. 在**测试 profile** 的两个桌面窗口里打开「阈值设置」。核对原值，先输入不合法的步数和颠倒的阈值，确认对应字段报错且不能保存。两边都留下不同草稿，仅在 A 保存：B 的进度应更新、输入仍保留并提示冲突。放弃 B 的草稿并重读，应与 A 一致。在下一次请求的 `<session-pressure>` 核对阈值和等级，重启后再核对一次。顺便确认窄窗口滚动、明暗主题，以及原「编辑」提示词和「现在交接」按钮。
 7. 子智能体验证：让旧会话用 `subagent` 派一个耗时任务，在它还在跑时交接。交接文档应有 `## 子智能体` 小节，续接提示应有 `## 子智能体接手`；新会话应能用 `subagent` 按提示词重新派出，且旧会话侧边栏里的子会话状态变为已打断/已结束。
 
 > 本机没有可用的 Electron 浏览器（`dsh_browser_open` 报 browser provider unavailable），界面视觉验证由用户在真实桌面窗口里手工完成；`session-handoff` 占位已用 Client 的 `Slots.listSubTree` 确认 active。刷新后若状态栏仍不出现，先看浏览器控制台是否有 Client 半的加载错误。
