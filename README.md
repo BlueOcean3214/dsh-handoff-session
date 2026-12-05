@@ -161,7 +161,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 ## 兼容性
 
-- `package.json` 声明 `engines.dsh: ">=0.2.0-rc.2 <0.3.0-0"`、`engines.node: ">=20"`；开发与真机验证用的是 DSH 桌面版 `0.2.1-rc.3`。DSH 1.0 或 0.3 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下，而不是装上去再炸宿主。
+- `package.json` 声明 `engines.dsh: ">=0.2.0-rc.2 <0.3.0-0"`、`engines.node: ">=20"`；开发与真机验证用的是 DSH 桌面版 `0.2.2-rc.5`（此前 0.2.1-rc.3 也验过，0.2.x 全线同一条兼容路径）。DSH 1.0 或 0.3 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下，而不是装上去再炸宿主。
 - 插件激活只硬依赖 `tools` 与 `systemPrompt` 两个服务；其余服务（`sessionProjections` / `sessionController` / `sessionQuery` / `sessionPersistence` / `subagents` / `workspaceRegistry` / `agentPresets`）都是可选解析（`ctx.get()` 优先，取不到再回落到同名属性）。
 - 可选服务缺失时的降级行为：没有 `sessionProjections` → 压力投影不注册，面板与 `<session-pressure>` 保持空，Host 日志有一条 warning，不影响其它插件；没有 `subagents` → 交接照常，文档里不出现子智能体小节；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用。
 - 唯一硬失败是 `sessionController`（`create` / `prompt`）：没有它就无法开新会话，工具会直接报错并说明“这个 DSH 版本还没被支持”，且在任何写盘之前失败，不会留下半份交接文档。
