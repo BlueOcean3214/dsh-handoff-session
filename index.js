@@ -792,16 +792,46 @@ function stringList(value) {
   return value.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.trim())
 }
 
+/** Case- and separator-insensitive path comparison key. */
+function normalizePath(value) {
+  return String(value ?? '').replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase()
+}
+
+/**
+ * Whether the workspace registry holds this Session.
+ * Returns true/false, or undefined when the registry cannot be read, so callers
+ * can fall back to the weaker "log exists" check instead of failing hard.
+ */
+async function workspaceHolds(ctx, sessionId) {
+  try {
+    const workspaces = serviceOf(ctx, 'workspaceRegistry')?.list?.() ?? []
+    if (!Array.isArray(workspaces) || workspaces.length === 0) return undefined
+    return workspaces.some((workspace) => Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(sessionId))
+  } catch {
+    return undefined
+  }
+}
+
 /** Find the workspace that owns this cwd, if any. */
 function workspaceFor(ctx, cwd) {
   try {
     const workspaces = serviceOf(ctx, 'workspaceRegistry')?.list?.() ?? []
-    const normalize = (value) => String(value).replace(/[\\/]+$/, '').toLowerCase()
-    const target = normalize(cwd)
-    return workspaces.find((workspace) => {
-      const root = normalize(workspace.path)
-      return target === root || target.startsWith(`${root}\\`) || target.startsWith(`${root}/`)
-    })
+    const target = normalizePath(cwd)
+    // Longest prefix wins: a workspace nested inside another one (for example
+    // F:\\project\\notes registered alongside F:\\project) must be matched before
+    // its parent, otherwise the parent shadows it and the new Session is created
+    // with a bare cwd that no workspace then accepts.
+    let best
+    let bestLength = -1
+    for (const workspace of workspaces) {
+      const root = normalizePath(workspace.path)
+      const hit = target === root || target.startsWith(`${root}\\`) || target.startsWith(`${root}/`)
+      if (hit && root.length > bestLength) {
+        best = workspace
+        bestLength = root.length
+      }
+    }
+    return best
   } catch {
     return undefined
   }
@@ -860,9 +890,17 @@ async function probeHandoffTarget(ctx, sessionId) {
       const records = await query.listSessions()
       const record = Array.isArray(records) ? records.find((entry) => entry?.header?.id === sessionId) : undefined
       if (record === undefined) return { durable: false, reason: 'it is no longer listed' }
-      if (record.persisted === true) return { durable: true, reason: 'its stored log is present' }
-      if (record.live === true) return { durable: false, reason: 'its Agent is still in memory but its stored log is gone' }
-      return { durable: false, reason: 'neither a stored log nor a live Agent remains' }
+      if (record.persisted !== true) {
+        if (record.live === true) return { durable: false, reason: 'its Agent is still in memory but its stored log is gone' }
+        return { durable: false, reason: 'neither a stored log nor a live Agent remains' }
+      }
+      // A stored log alone is not enough. A Session whose workspace attach was
+      // refused still writes a log to disk, but no workspace lists it and the UI
+      // cannot open it, so reusing it strands the user exactly like a deleted log.
+      const held = await workspaceHolds(ctx, sessionId)
+      if (held === false) return { durable: false, reason: 'its stored log exists but no workspace holds it' }
+      if (held === true) return { durable: true, reason: 'its stored log is present and a workspace holds it' }
+      return { durable: true, reason: 'its stored log is present (workspace membership unverified)' }
     } catch (error) {
       ctx.logger?.warn?.(`session_handoff: listing Sessions to verify ${sessionId} failed (${String(error)}); falling back to a live-Agent probe`)
     }
@@ -871,8 +909,11 @@ async function probeHandoffTarget(ctx, sessionId) {
   if (persistence !== undefined && typeof persistence.stat === 'function') {
     try {
       const snapshot = await persistence.stat(sessionId)
-      if (snapshot !== undefined) return { durable: true, reason: 'persistence reports a stored log' }
-      return { durable: false, reason: 'persistence reports no stored log' }
+      if (snapshot === undefined) return { durable: false, reason: 'persistence reports no stored log' }
+      const held = await workspaceHolds(ctx, sessionId)
+      if (held === false) return { durable: false, reason: 'its stored log exists but no workspace holds it' }
+      if (held === true) return { durable: true, reason: 'persistence reports a stored log and a workspace holds it' }
+      return { durable: true, reason: 'persistence reports a stored log (workspace membership unverified)' }
     } catch (error) {
       ctx.logger?.warn?.(`session_handoff: stat of previous new Session ${sessionId} failed (${String(error)}); falling back to a live-Agent probe`)
     }
@@ -886,6 +927,11 @@ async function probeHandoffTarget(ctx, sessionId) {
     if (resolved !== null && typeof resolved === 'object' && 'error' in resolved) {
       return { durable: false, reason: `resolveAgent reported ${String(resolved.error?.message ?? resolved.error)}` }
     }
+    // A live Agent can still be unreachable in the sidebar when its workspace
+    // attach was refused, so the membership check applies on this path too.
+    const held = await workspaceHolds(ctx, sessionId)
+    if (held === false) return { durable: false, reason: 'a live Agent remains but no workspace holds it' }
+    if (held === true) return { durable: true, reason: 'a live Agent remains and a workspace holds it' }
     return { durable: true, reason: 'resolveAgent returned a live Agent (durability unverified)' }
   } catch (error) {
     return { durable: false, reason: `resolveAgent failed: ${String(error)}` }
