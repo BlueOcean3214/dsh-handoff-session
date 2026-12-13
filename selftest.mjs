@@ -14,6 +14,14 @@ let policySection
 let concluded = false
 let createdRequest
 let promptedRequest
+// Model inheritance evidence: every selectModel call lands here, and ops keeps
+// the ordering of select-vs-prompt per new Session.
+const selectedModels = []
+const ops = []
+const warnings = []
+// Models that selectModel rejects, simulating a route that left the catalog
+// between the old Session's last request and the handoff.
+const brokenSelectModels = new Set()
 // Two independent facts, exactly like the Host: an Agent can stay attached to
 // this process after its stored log directory was deleted.
 const liveSessions = new Set()
@@ -106,7 +114,7 @@ const ctx = {
     cleanup.push(disposer)
     return disposer
   },
-  logger: { warn() {} },
+  logger: { warn(message) { warnings.push(String(message)) } },
   sessionProjections: {
     register(definition) {
       projection = definition
@@ -192,7 +200,18 @@ const ctx = {
     async prompt(request, signal) {
       assert.equal(signal.aborted, false)
       promptedRequest = request
+      ops.push(`prompt:${request.sessionId}`)
       return { accepted: true }
+    },
+    // The real contract validates the route, records the Session selection, and
+    // saves the default in the background; the fixture only needs the first part.
+    async selectModel(request) {
+      if (brokenSelectModels.has(request.model)) {
+        throw new Error(`session/model-unavailable: pi-ai provider "${request.provider}" has no configured model "${request.model}"`)
+      }
+      selectedModels.push(request)
+      ops.push(`select:${request.sessionId}`)
+      return { selected: { provider: request.provider, model: request.model } }
     },
   },
 }
@@ -255,7 +274,8 @@ const policy = policySection.text
 assert.match(policy, /session_handoff/)
 assert.match(policy, /recommended at turn 20/)
 
-// Exercise the full handoff.
+// Exercise the full handoff. The initiating Agent carries the model selection
+// the user was actually working with, exactly like the real Agent.model.
 const result = await tool.execute(
   {
     goal: 'Ship the session handoff plugin.',
@@ -268,7 +288,12 @@ const result = await tool.execute(
     nextPrompt: 'Install the bundle, then start a session and call session_handoff.\n\n```bash\nnode selftest.mjs\n```',
   },
   {
-    agent: { session },
+    agent: {
+      session,
+      model: {
+        current: () => ({ provider: 'xxx', model: 'nfx/gemini-4-neon', reasoningEffort: 'xhigh' }),
+      },
+    },
     signal: new AbortController().signal,
     concludeTurn() {
       concluded = true
@@ -288,6 +313,20 @@ assert.ok(promptedRequest.requestId)
 assert.match(promptedRequest.content[0].text, /请先阅读交接文档/)
 assert.match(promptedRequest.content[0].text, /完整转录/)
 assert.match(promptedRequest.content[0].text, /Install the bundle/)
+
+// The fresh Session inherits the old Session's model BEFORE the continuation
+// prompt is queued, so its first turn never falls back to a drifting global default.
+assert.deepEqual(selectedModels[0], {
+  sessionId: 'new-session-1',
+  provider: 'xxx',
+  model: 'nfx/gemini-4-neon',
+  reasoningEffort: 'xhigh',
+})
+assert.ok(
+  ops.indexOf('select:new-session-1') !== -1 && ops.indexOf('select:new-session-1') < ops.indexOf('prompt:new-session-1'),
+  `the inherited model is selected before the continuation prompt, got ${JSON.stringify(ops)}`,
+)
+assert.match(result.message, /nfx\/gemini-4-neon/)
 
 const markdown = await readFile(result.handoffPath, 'utf8')
 assert.match(markdown, /# 会话交接文档/)
@@ -440,6 +479,45 @@ assert.equal(createdRequest.agentPreset, undefined)
 assert.match(stalePreset.message, /retired/)
 assert.match(stalePreset.message, /default preset/)
 stalePresets.clear()
+
+// Every handoff after the first ran with a model-less Agent fixture and no
+// request header, so none of them may have invented a selection.
+assert.equal(selectedModels.length, 1, `no inheritance without any model source, got ${JSON.stringify(selectedModels)}`)
+
+// Fallback: an Agent object without a model facet (API drift) still inherits
+// from the Session's last request header when one exists.
+session.requestHeader = () => ({ config: { provider: 'xxx', model: 'nfx/gemini-4-carbon', reasoningEffort: 'high' } })
+const headerInherited = await tool.execute(
+  { summary: 'header fallback', nextPrompt: 'header fallback', forceNew: true },
+  { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(headerInherited.status, 'created')
+assert.deepEqual(selectedModels[selectedModels.length - 1], {
+  sessionId: headerInherited.newSessionId,
+  provider: 'xxx',
+  model: 'nfx/gemini-4-carbon',
+  reasoningEffort: 'high',
+})
+delete session.requestHeader
+
+// An unroutable inherited model costs only the inheritance, never the handoff.
+brokenSelectModels.add('gone-model')
+const warningsBeforeUnroutable = warnings.length
+const unroutable = await tool.execute(
+  { summary: 'unroutable model', nextPrompt: 'unroutable model', forceNew: true },
+  {
+    agent: { session, model: { current: () => ({ provider: 'xxx', model: 'gone-model', reasoningEffort: 'xhigh' }) } },
+    signal: new AbortController().signal,
+    concludeTurn() {},
+  },
+)
+assert.equal(unroutable.status, 'created')
+assert.ok(
+  warnings.slice(warningsBeforeUnroutable).some((line) => /could not inherit/.test(line)),
+  `expected an inheritance warning, got ${JSON.stringify(warnings)}`,
+)
+assert.ok(!selectedModels.some((entry) => entry.model === 'gone-model'), 'the unroutable model was never recorded')
+brokenSelectModels.clear()
 
 // A Session started in a subdirectory of a workspace still gets a successor: DSH
 // refuses to attach it to the parent workspace, but the new Session already
