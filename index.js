@@ -470,7 +470,7 @@ async function collectSubagents(ctx, session, config, agent) {
           row.id,
           agent !== undefined
             ? { kind: 'ancestor', agent }
-            : { kind: 'user', parentSessionId: session.id },
+            : { kind: 'user' },
         )
         report.interruptRequested += 1
         if (item !== undefined) item.interruptRequested = true
@@ -939,7 +939,7 @@ async function probeHandoffTarget(ctx, sessionId) {
 }
 
 /** Register the tool. */
-function createTool(ctx, config, completed, inFlight) {
+function createTool(ctx, config, completed, inFlight, getPressureState) {
   return {
     name: TOOL_NAME,
     description:
@@ -1049,7 +1049,7 @@ function createTool(ctx, config, completed, inFlight) {
       const running = inFlight.get(session.id)
       if (running !== undefined) return await running
 
-      const operation = performHandoff({ ctx, config, session, args, exec })
+      const operation = performHandoff({ ctx, config, session, args, exec, getPressureState })
       inFlight.set(session.id, operation)
       try {
         const result = await operation
@@ -1064,13 +1064,11 @@ function createTool(ctx, config, completed, inFlight) {
 
 /** Perform the handoff: document, fresh Session, continuation prompt. */
 async function performHandoff(options) {
-  const { ctx, config, session, args, exec } = options
+  const { ctx, config, session, args, exec, getPressureState } = options
   const cwd = session.header.cwd ?? process.cwd()
   const labels = LABELS[config.language] ?? LABELS.zh
   const now = new Date()
-  const state = (typeof serviceOf(ctx, 'sessionProjections')?.stateOf === 'function'
-    ? serviceOf(ctx, 'sessionProjections').stateOf(session, PROJECTION_KEY)
-    : undefined) ?? {
+  const state = (typeof getPressureState === 'function' ? getPressureState(session) : undefined) ?? {
     turn: 0,
     step: 0,
     contextWindow: 0,
@@ -1281,6 +1279,16 @@ async function listAgentPresets(ctx) {
   }
 }
 
+/** Read the pressure projection through the handle returned by its awaited registration. */
+function readPressureState(handle, session) {
+  if (handle === undefined || typeof handle.stateOf !== 'function') return undefined
+  try {
+    return handle.stateOf(session)
+  } catch {
+    return undefined
+  }
+}
+
 /** Register the pressure projection. */
 function registerProjection(ctx, config, getPresets) {
   const projections = serviceOf(ctx, 'sessionProjections')
@@ -1417,14 +1425,23 @@ function registerProjection(ctx, config, getPresets) {
 // sessionQuery, sessionPersistence, workspaceRegistry and agentPresets are
 // resolved through serviceOf(), so a DSH build that renames, moves, or drops
 // one of them degrades to a warning instead of blocking activation.
-export const inject = ['tools', 'systemPrompt']
+export const inject = ['tools', 'systemPrompt', 'sessionProjections']
 
 /** Activate the bundle. */
-export function apply(ctx, rawConfig) {
+export async function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
   const completed = new Map()
   const inFlight = new Map()
   let presets = []
+  let pressureHandle
+  try {
+    // 0.3 reads projection state through the handle yielded by an awaited
+    // registration; registry-level stateOf(session, key) is deprecated.
+    pressureHandle = await registerProjection(ctx, config, () => presets)
+  } catch (error) {
+    ctx.logger?.warn?.(`session-handoff: the pressure projection could not be registered on this DSH build (${String(error)}); continuing without pressure metrics`)
+  }
+  const getPressureState = (session) => readPressureState(pressureHandle, session)
 
   ctx.effect(() => {
     let stopped = false
@@ -1457,7 +1474,6 @@ export function apply(ctx, rawConfig) {
       }
     }
 
-    install('the pressure projection', () => registerProjection(ctx, config, () => presets))
     install('the Session policy section', () => ctx.systemPrompt.section({
       name: 'session-handoff-policy',
       order: 650,
@@ -1469,19 +1485,12 @@ export function apply(ctx, rawConfig) {
       text: (context) => {
         const agent = context?.agent ?? context?.scope
         if (agent?.session === undefined) return ''
-        const projections = serviceOf(ctx, 'sessionProjections')
-        if (typeof projections?.stateOf !== 'function') return ''
-        let state
-        try {
-          state = projections.stateOf(agent.session, PROJECTION_KEY)
-        } catch {
-          return ''
-        }
+        const state = getPressureState(agent.session)
         if (state === undefined) return ''
         return pressureText(state, assess(state, config), config)
       },
     }))
-    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight)))
+    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, getPressureState)))
     return () => {
       stopped = true
       if (presetTimer !== undefined) clearTimeout(presetTimer)

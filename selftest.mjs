@@ -110,11 +110,18 @@ const ctx = {
   sessionProjections: {
     register(definition) {
       projection = definition
-      return () => {}
+      return Promise.resolve({
+        stateOf(_session) {
+          return state
+        },
+        readerFor(_session) {
+          return () => state
+        },
+        async dispose() {},
+      })
     },
-    stateOf(_session, key) {
-      assert.equal(key, 'sessionHandoffPressure')
-      return state
+    stateOf() {
+      throw new Error('registry-level stateOf is deprecated in DSH 0.3')
     },
   },
   systemPrompt: {
@@ -197,7 +204,7 @@ const ctx = {
   },
 }
 
-apply(ctx, {})
+await apply(ctx, {})
 assert.ok(projection, 'projection registered')
 assert.ok(tool, 'tool registered')
 assert.ok(policySection, 'policy section registered')
@@ -515,7 +522,7 @@ workspaces.pop()
       },
     },
   }
-  apply(bare, {})
+  await apply(bare, {})
   assert.equal(typeof compatTool?.execute, 'function')
   assert.ok(warnings.some((line) => /sessionProjections/.test(line)), `expected a projection warning, got ${JSON.stringify(warnings)}`)
   await assert.rejects(
