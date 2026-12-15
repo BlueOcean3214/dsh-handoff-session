@@ -1279,14 +1279,25 @@ async function listAgentPresets(ctx) {
   }
 }
 
-/** Read the pressure projection through the handle returned by its awaited registration. */
-function readPressureState(handle, session) {
-  if (handle === undefined || typeof handle.stateOf !== 'function') return undefined
-  try {
-    return handle.stateOf(session)
-  } catch {
-    return undefined
+/** Read the pressure projection on either side of the 0.2 -> 0.3 registration change. */
+function readPressureState(handle, projections, session) {
+  if (handle !== undefined && typeof handle.stateOf === 'function') {
+    try {
+      return handle.stateOf(session)
+    } catch {
+      // Fall through to the legacy registry read below.
+    }
   }
+  // DSH 0.2.0-0.2.1 returns a disposer from register() and exposes the state
+  // only through the registry-level stateOf(session, key) call.
+  if (projections !== undefined && typeof projections.stateOf === 'function') {
+    try {
+      return projections.stateOf(session, PROJECTION_KEY)
+    } catch {
+      // Both the handle and the legacy registry read failed; continue without metrics.
+    }
+  }
+  return undefined
 }
 
 /** Register the pressure projection. */
@@ -1434,14 +1445,15 @@ export async function apply(ctx, rawConfig) {
   const inFlight = new Map()
   let presets = []
   let pressureHandle
+  const projections = serviceOf(ctx, 'sessionProjections')
   try {
-    // 0.3 reads projection state through the handle yielded by an awaited
-    // registration; registry-level stateOf(session, key) is deprecated.
+    // 0.2.2+/0.3 return an awaitable handle; 0.2.0/0.2.1 return a synchronous
+    // disposer and must be read through the registry-level stateOf fallback.
     pressureHandle = await registerProjection(ctx, config, () => presets)
   } catch (error) {
     ctx.logger?.warn?.(`session-handoff: the pressure projection could not be registered on this DSH build (${String(error)}); continuing without pressure metrics`)
   }
-  const getPressureState = (session) => readPressureState(pressureHandle, session)
+  const getPressureState = (session) => readPressureState(pressureHandle, projections, session)
 
   ctx.effect(() => {
     let stopped = false

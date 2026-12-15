@@ -534,6 +534,55 @@ workspaces.pop()
   )
 }
 
+// Compatibility: DSH 0.2.0/0.2.1 return a synchronous disposer from
+// sessionProjections.register() and expose the state only through the
+// registry-level stateOf(session, key) call.
+{
+  let legacyPressure
+  let registryReads = 0
+  const legacy = {
+    effect(setup) {
+      const disposer = setup()
+      cleanup.push(disposer)
+      return disposer
+    },
+    logger: { warn() {} },
+    get() {
+      throw new Error('unknown service')
+    },
+    sessionProjections: {
+      register() {
+        return () => {}
+      },
+      stateOf(sessionArg, key) {
+        registryReads += 1
+        assert.equal(sessionArg, session)
+        assert.equal(key, 'sessionHandoffPressure')
+        return state
+      },
+    },
+    systemPrompt: {
+      section() { return () => {} },
+      context(context) {
+        legacyPressure = context
+        return () => {}
+      },
+    },
+    tools: {
+      register() {
+        return () => {}
+      },
+    },
+  }
+  await apply(legacy, {})
+  assert.ok(legacyPressure, 'legacy pressure context registered')
+  const legacyText = legacyPressure.text({ agent: { session } })
+  assert.match(legacyText, /<session-pressure /)
+  assert.match(legacyText, /turn="22"/)
+  assert.match(legacyText, /step="677"/)
+  assert.ok(registryReads > 0, 'legacy registry stateOf was read')
+}
+
 for (const dispose of cleanup.reverse()) dispose?.()
 await rm(temp, { recursive: true, force: true })
 console.log('selftest: ok')

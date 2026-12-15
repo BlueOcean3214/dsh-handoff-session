@@ -57,6 +57,11 @@ const args = [
   '--description-zh', oldPlugin?.description?.zh ?? defaults.plugin.description.zh,
 ]
 
+// Keep the market index in sync with the engine range published in package.json.
+if (typeof pkg.engines?.dsh === 'string' && pkg.engines.dsh.trim() !== '') {
+  args.push('--dsh-range', pkg.engines.dsh)
+}
+
 const validator = process.env.DSH_MARKET_VALIDATOR ??
   `${process.env.TEMP}\\pmi-verify\\node_modules\\@deepseek-ai\\dsh-plugin-market-index\\lib\\index.js`
 
