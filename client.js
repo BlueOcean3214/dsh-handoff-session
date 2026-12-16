@@ -31,11 +31,41 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // Cordis only exposes what this bundle declares in its own `inject` list, so
+    // `ctx.remote` exists here because 'remote', 'remote.models' and
+    // 'remote.settings' are declared below. The read is still guarded: a Web shell
+    // that has not grown one of those namespaces must degrade to the honest
+    // fallback notes instead of failing the whole client entry.
+    const remoteOf = (ctx, name) => {
+      try {
+        return ctx.remote[name]
+      } catch {
+        return undefined
+      }
+    }
+
     const PROJECTION_KEY = 'sessionHandoffPressure'
 
     // The settings namespace is the profile ENTRY id, not the npm package name:
     // the Host keys its settings rows by the id the profile row carries.
     const SETTINGS_NS = 'session-handoff'
+
+    // Calls made through `ctx.remote.*` answer with a RemoteResult:
+    // `{ ok: true, data }` or `{ ok: false, error: { code, message } }`. The
+    // host-side lane and older builds return the payload directly, so a value
+    // without an `ok` flag passes through untouched.
+    function unwrapRemote(value) {
+      if (value === null || typeof value !== 'object' || !('ok' in value)) return value
+      if (value.ok === false) {
+        const failure = value.error
+        const code = typeof failure?.code === 'string' ? `${failure.code}: ` : ''
+        const reason = typeof failure === 'string'
+          ? failure
+          : String(failure?.message ?? failure ?? 'the host refused the call')
+        throw new Error(`${code}${reason}`)
+      }
+      return value.data
+    }
 
     /** Unwrap a `describe()` answer: a bare array, or `{ namespaces: [...] }`. */
     function settingsRow(listed, ns = SETTINGS_NS) {
@@ -56,11 +86,11 @@ window.__ModuleLoader__.load({
     async function saveAutoHandoff(settings, value, revision) {
       const write = async (expected) => {
         if (typeof settings.mutate === 'function') {
-          await settings.mutate(SETTINGS_NS, [{ op: 'set', path: ['autoHandoff'], value }], expected)
+          unwrapRemote(await settings.mutate(SETTINGS_NS, [{ op: 'set', path: ['autoHandoff'], value }], expected))
           return
         }
         if (typeof settings.update === 'function') {
-          await settings.update(SETTINGS_NS, { autoHandoff: value }, expected)
+          unwrapRemote(await settings.update(SETTINGS_NS, { autoHandoff: value }, expected))
           return
         }
         throw new Error('this DSH build exposes no settings write API')
@@ -69,7 +99,7 @@ window.__ModuleLoader__.load({
         await write(revision)
       } catch (error) {
         if (!isConflict(error) || typeof settings.describe !== 'function') throw error
-        const row = settingsRow(await settings.describe())
+        const row = settingsRow(unwrapRemote(await settings.describe()))
         await write(typeof row?.revision === 'number' ? row.revision : undefined)
       }
     }
@@ -164,6 +194,7 @@ window.__ModuleLoader__.load({
         modelFromFallback: '读不到模型清单，这里只能列内置的备用模型。',
         modelEmpty: '读不到任何模型，新会话只能继承当前默认模型。',
         modelProblems: '这些供应商没读到：{list}',
+        modelFailed: '模型清单读取失败：{reason}',
       },
       en: {
         title: 'Session handoff',
@@ -233,6 +264,7 @@ window.__ModuleLoader__.load({
         modelFromFallback: 'The model catalog was unreachable; only the built-in fallback pair is listed.',
         modelEmpty: 'No model could be read; the fresh session can only inherit the current default.',
         modelProblems: 'Unreachable providers: {list}',
+        modelFailed: 'Could not read the model list: {reason}',
       },
     }
 
@@ -471,9 +503,15 @@ window.__ModuleLoader__.load({
       )
         .filter((text) => text !== '' && text !== 'unknown')
         .join('、')
-      const modelHintText = modelProblems.length > 0
-        ? `${modelNote} ${t('modelProblems').replace('{list}', modelProblems)}`
-        : modelNote
+      // The note names where the list came from, lists the providers that failed,
+      // and - when the catalog call itself was refused - quotes the host's own
+      // reason instead of quietly showing a shorter list.
+      const modelHintParts = [modelNote]
+      if (modelProblems.length > 0) modelHintParts.push(t('modelProblems').replace('{list}', modelProblems))
+      if (typeof modelState?.error === 'string' && modelState.error !== '') {
+        modelHintParts.push(t('modelFailed').replace('{reason}', modelState.error))
+      }
+      const modelHintText = modelHintParts.join(' ')
       const succeeded = view?.handoffSucceeded === true
       const pending = view?.handoffPending === true || sent
       const accent = succeeded ? LEVEL_COLOR.low : LEVEL_COLOR[level] ?? LEVEL_COLOR.low
@@ -542,7 +580,9 @@ window.__ModuleLoader__.load({
           return
         }
         try {
-          const row = settingsRow(await settings.describe())
+          const row = settingsRow(unwrapRemote(await settings.describe()))
+          // `remote.settings` answers with a RemoteResult; a bare host-side list
+          // still passes through unwrapRemote untouched.
           const value = typeof row?.value?.autoHandoff === 'boolean' ? row.value.autoHandoff : null
           setAutoState({
             value,
@@ -567,7 +607,7 @@ window.__ModuleLoader__.load({
           return
         }
         try {
-          const catalog = await modelsApi.catalog()
+          const catalog = unwrapRemote(await modelsApi.catalog())
           const rows = catalogRows(catalog)
           const problems = (Array.isArray(catalog?.failures) ? catalog.failures : [])
             .map((row) => String(row?.id ?? row?.provider ?? ''))
@@ -1194,10 +1234,14 @@ window.__ModuleLoader__.load({
     `
 
     return {
-      // Only the slot registry is required. locale, uiWorkspace and sessions are
-      // read defensively so a newer Web shell that renames one cannot stop the
-      // strip from mounting.
-      inject: ['slots'],
+      // Cordis gives a bundle only what its own `inject` list declares, and that
+      // rule covers the generated `remote.*` namespaces too: without 'remote',
+      // 'remote.models' and 'remote.settings' here, `ctx.remote` never exists in
+      // this scope, the catalog read and the autoHandoff write both die at the
+      // context proxy, and the panel can only ever show the fallback note.
+      // locale, uiWorkspace and sessions stay undeclared on purpose - they are
+      // read defensively so a renamed service cannot stop the strip from mounting.
+      inject: ['slots', 'remote', 'remote.models', 'remote.settings'],
       apply(ctx) {
         const locale = serviceOf(ctx, 'locale')
         const translate = locale?.bind?.('session-handoff')
@@ -1242,10 +1286,10 @@ window.__ModuleLoader__.load({
                 t,
                 getUiWorkspace: () => serviceOf(ctx, 'uiWorkspace'),
                 getSessions: () => serviceOf(ctx, 'sessions'),
-                // Both are optional services: an older build without them must
-                // still render the panel, just with the honest fallback notes.
-                getSettings: () => serviceOf(ctx, 'remote.settings'),
-                getModels: () => serviceOf(ctx, 'remote.models'),
+                // Both go through the declared `remote` namespace; a shell that has
+                // not grown one of them still renders the panel with honest notes.
+                getSettings: () => remoteOf(ctx, 'settings'),
+                getModels: () => remoteOf(ctx, 'models'),
               }),
             ),
           )

@@ -16,6 +16,11 @@ const source = readFileSync(join(here, 'client.js'), 'utf8')
 
 let loaded
 const stateQueue = []
+// Every useState write the component attempts, in order: the only way to see what
+// an asynchronous read decided in a stub that never re-renders.
+const stateWrites = []
+// Disposers returned by the eagerly-run effects, drained at the end of the file.
+const effectDisposers = []
 const store = new Map()
 globalThis.localStorage = {
   getItem(key) {
@@ -43,9 +48,18 @@ const React = {
   },
   useState(initial) {
     const forced = stateQueue.shift()
-    return [forced === undefined ? initial : forced, () => {}]
+    const value = forced === undefined ? initial : forced
+    return [value, (next) => stateWrites.push({ base: value, next: typeof next === 'function' ? next(value) : next })]
   },
-  useEffect() {},
+  useEffect(fn) {
+    // Effects run once, eagerly, the way a mount does: the panel kicks its reads
+    // from an effect, and a stub that ignored effects could never prove those
+    // calls happen. Disposers are drained at the end of the file.
+    try {
+      const dispose = fn()
+      if (typeof dispose === 'function') effectDisposers.push(dispose)
+    } catch {}
+  },
   useRef(value) {
     return { current: value }
   },
@@ -78,6 +92,25 @@ if (!Array.isArray(moduleFace.inject) || !moduleFace.inject.includes('slots')) {
   throw new Error('client module must inject slots')
 }
 
+// Regression guard for the defect that made the panel useless: Cordis only builds
+// `ctx.remote` for namespaces the client entry declares in its OWN inject list, and
+// a missing 'remote.models' / 'remote.settings' entry does not throw anywhere - it
+// just leaves the model list empty forever. Assert the declaration twice: on the
+// module face and on the source text, so trimming or renaming the list fails here.
+const REQUIRED_INJECT = ['slots', 'remote', 'remote.models', 'remote.settings']
+for (const name of REQUIRED_INJECT) {
+  if (!moduleFace.inject.includes(name)) {
+    throw new Error(`client module must inject '${name}', got ${JSON.stringify(moduleFace.inject)}`)
+  }
+}
+const injectLiteral = /inject:\s*\[([^\]]*)\]/.exec(source)
+if (injectLiteral === null) throw new Error('no inject list literal found in client.js')
+for (const name of REQUIRED_INJECT) {
+  if (!injectLiteral[1].includes(`'${name}'`)) {
+    throw new Error(`client.js must declare '${name}' in its inject list: ${injectLiteral[1]}`)
+  }
+}
+
 let registration
 const disposed = []
 const ctx = {
@@ -101,6 +134,29 @@ const ctx = {
     },
   },
 }
+
+// Emulate the Cordis rule instead of handing the component a god-mode context: a
+// bundle may only read what it declared. An undeclared namespace throws inside the
+// component's guarded lookup - which is how the live app behaves - so with the
+// catalog and settings assertions further down, a forgotten declaration fails here.
+const remoteServices = {}
+function requireDeclared(name) {
+  if (!moduleFace.inject.includes(name)) {
+    throw new Error(`the client bundle reads '${name}' without declaring it in inject`)
+  }
+}
+Object.defineProperty(ctx, 'remote', {
+  get() {
+    requireDeclared('remote')
+    return new Proxy({}, {
+      get(_target, key) {
+        if (typeof key !== 'string') return undefined
+        requireDeclared(`remote.${key}`)
+        return remoteServices[key]
+      },
+    })
+  },
+})
 
 moduleFace.apply(ctx)
 
@@ -334,7 +390,8 @@ const settingsStub = {
     settingsCalls.push({ ns, patch, revision })
   },
 }
-ctx['remote.settings'] = settingsStub
+requireDeclared('remote.settings')
+remoteServices.settings = settingsStub
 stateQueue.push(true, false, '', '', false, '', '', { value: false, revision: 7 }, null)
 const switchRender = render({})
 const switchButton = findByRole(switchRender, 'switch')
@@ -367,7 +424,7 @@ const conflictStub = {
   },
 }
 stateQueue.push(true, false, '', '', false, '', '', { value: true, revision: 7 }, null)
-ctx['remote.settings'] = conflictStub
+remoteServices.settings = conflictStub
 const conflictSwitch = findByRole(render({}), 'switch')
 conflictSwitch.props.onClick()
 await settle()
@@ -408,6 +465,78 @@ if (!catalogText.includes('这些供应商没读到：siliconflow')) throw new E
 findPrimary(catalogRender).props.onClick()
 if (typeof catalogDraft !== 'string' || !catalogDraft.includes('"provider": "local-0"')) {
   throw new Error(`the chosen model must reach the handoff draft: ${String(catalogDraft)}`)
+}
+
+// The catalog has to arrive through the declared `remote.models` namespace and in
+// the RemoteResult envelope the Host answers with ({ ok, data } / { ok, error }).
+// Both the payload mapping and the refusal reason must reach the panel state.
+let catalogCalls = 0
+remoteServices.models = {
+  catalog: async () => {
+    catalogCalls += 1
+    return {
+      ok: true,
+      data: {
+        default: { provider: 'local-0', model: 'qwen3.8' },
+        routableProviders: ['local-0'],
+        groups: [{ id: 'local-0', name: 'Local', models: [{ id: 'qwen3.8', name: 'qwen3.8' }] }],
+        failures: [{ provider: 'siliconflow', message: 'registry offline' }],
+      },
+    }
+  },
+}
+stateWrites.length = 0
+stateQueue.push(true, false, '', '', false, '', '', null, null)
+render({})
+await settle()
+if (catalogCalls === 0) throw new Error('the panel must read the model list through remote.models.catalog()')
+const catalogResult = stateWrites.map((entry) => entry.next).reverse().find((value) => Array.isArray(value?.rows))
+if (catalogResult === undefined) throw new Error('the catalog answer must land in the panel state')
+const catalogRow = catalogResult.rows[0]
+if (catalogRow?.provider !== 'local-0' || catalogRow?.model !== 'qwen3.8' || catalogRow?.label !== 'Local · qwen3.8') {
+  throw new Error(`group/model ids and names must map onto roster rows: ${JSON.stringify(catalogResult.rows)}`)
+}
+if ((catalogResult.problems ?? []).join(',') !== 'siliconflow') {
+  throw new Error(`unreadable providers in the payload must be kept: ${JSON.stringify(catalogResult.problems)}`)
+}
+
+// A refused catalog quotes the Host's own reason instead of pretending the list is
+// simply empty - that difference is what tells the user to fix a provider key.
+remoteServices.models = {
+  catalog: async () => ({ ok: false, error: { code: 'models/unavailable', message: 'no route to the model registry' } }),
+}
+stateWrites.length = 0
+stateQueue.push(true, false, '', '', false, '', '', null, null)
+render({})
+await settle()
+const refused = stateWrites.map((entry) => entry.next).reverse().find((value) => typeof value?.error === 'string')
+if (refused === undefined) throw new Error('a refused catalog must be recorded')
+if (!refused.error.includes('models/unavailable') || !refused.error.includes('no route to the model registry')) {
+  throw new Error(`the refusal code and reason must reach the panel: ${refused.error}`)
+}
+
+// A rejected settings write is surfaced with its code and reason; the switch must
+// not look like it worked.
+remoteServices.settings = {
+  describe: async () => ({ ok: true, data: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 21 }] } }),
+  mutate: async () => ({ ok: false, error: { code: 'settings/rejected', message: 'this bundle may not write settings' } }),
+}
+stateQueue.push(true, false, '', '', false, '', '', { value: true, revision: 21 }, null)
+const rejectedSwitch = findByRole(render({}), 'switch')
+stateWrites.length = 0
+rejectedSwitch.props.onClick()
+await settle()
+await settle()
+const rejected = stateWrites.map((entry) => entry.next).reverse().find((value) => typeof value?.error === 'string')
+if (rejected === undefined) throw new Error('a rejected settings write must be surfaced')
+if (!rejected.error.includes('settings/rejected') || !rejected.error.includes('this bundle may not write settings')) {
+  throw new Error(`the rejection code and reason must reach the panel: ${rejected.error}`)
+}
+
+for (const dispose of effectDisposers.reverse()) {
+  try {
+    dispose()
+  } catch {}
 }
 
 console.log('client selftest: ok')
