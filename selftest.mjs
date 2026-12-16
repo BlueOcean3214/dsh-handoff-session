@@ -583,6 +583,59 @@ workspaces.pop()
   assert.ok(registryReads > 0, 'legacy registry stateOf was read')
 }
 
+// Configuration variant: autoHandoff: false keeps the pressure hint but tells
+// the model never to start a handoff on its own.
+{
+  let variantPressure
+  let variantPolicy
+  const variant = {
+    effect(setup) {
+      const disposer = setup()
+      cleanup.push(disposer)
+      return disposer
+    },
+    logger: { warn() {} },
+    get() {
+      throw new Error('unknown service')
+    },
+    sessionProjections: {
+      register() {
+        return Promise.resolve({
+          stateOf() {
+            return state
+          },
+          readerFor() {
+            return () => state
+          },
+          async dispose() {},
+        })
+      },
+    },
+    systemPrompt: {
+      section(section) {
+        variantPolicy = section
+        return () => {}
+      },
+      context(context) {
+        variantPressure = context
+        return () => {}
+      },
+    },
+    tools: {
+      register() {
+        return () => {}
+      },
+    },
+  }
+  await apply(variant, { autoHandoff: false })
+  assert.ok(variantPressure, 'variant pressure context registered')
+  const variantText = variantPressure.text({ agent: { session } })
+  assert.match(variantText, /automatic handoff is disabled/)
+  assert.ok(!/handoff: recommended/.test(variantText), 'no automatic handoff instruction')
+  assert.ok(variantPolicy, 'variant policy section registered')
+  assert.match(variantPolicy.text, /never call `session_handoff` on your own/)
+}
+
 for (const dispose of cleanup.reverse()) dispose?.()
 await rm(temp, { recursive: true, force: true })
 console.log('selftest: ok')

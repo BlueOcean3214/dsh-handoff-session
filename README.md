@@ -114,6 +114,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 | `turnsWatch` / `turnsSoft` / `turnsUrgent` | 10 / 20 / 30 | 轮数阈值 |
 | `stepsWatch` / `stepsSoft` / `stepsUrgent` | 250 / 500 / 900 | 步数阈值 |
 | `contextWatch` / `contextSoft` / `contextUrgent` | 0.40 / 0.60 / 0.85 | 上下文占用比例阈值 |
+| `autoHandoff` | `true` | 是否允许自动交接：`true` = 压力到 `recommended` / `urgent` 时模型自己在干净检查点交接；`false` = 只有手动点「会话交接」才交接（详见「自动交接」） |
 | `handoffDir` | `.dsh/handoffs` | 相对会话 cwd 的交接文档目录 |
 | `language` | `zh` | 文档和续接提示语言，`zh` 或 `en` |
 | `handoffPrompt` | 空 | “现在交接”发出去的指令文案；空 = 内置文案。支持 `{level}` `{pct}` `{turn}` `{step}` 占位符 |
@@ -158,6 +159,15 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - **在配置里改**：`cordis.patch.yml` 的 `handoffPrompt`，对所有设备生效，也是面板默认显示的内容；面板里保存的文案会覆盖它。
 - 两种都支持 `{level}`（当前等级文字）、`{pct}`（上下文占比）、`{turn}`、`{step}` 占位符，发送前会替换成当前值；留空即用内置文案。
 - 选了「下个会话模式」时，模式说明仍然会追加在指令末尾，不受自定义文案影响。
+
+### 自动交接
+
+`autoHandoff`（布尔，默认 `true`）管的是“模型能不能自己发起交接”，阈值只决定“什么时候算有压力”，两者分开：
+
+- `true`：系统提示里的策略段允许模型在 `level` 到 `recommended` / `urgent`、且处于可持久化检查点时自己调用 `session_handoff`；`<session-pressure>` 里同时带上当前阈值。
+- `false`：策略段改成“任何情况下都不要自己调用 `session_handoff`，只有用户点「会话交接」按钮才交接”。压力投影、面板进度和状态点照常显示，只是模型不会自己动手。
+- 这个键只有 Host 侧一份配置，面板显示的是它算出来的生效值，不做每份浏览器各自一套的本机覆盖（那种开关会让面板显示的状态和宿主实际行为不一致）。
+- 和其余配置一样只在插件启动时读一次：改完把 bundle 关掉再打开（或重启 DSH）才生效。
 
 ## 兼容性
 

@@ -32,6 +32,9 @@ const DEFAULTS = Object.freeze({
   contextWatch: 0.4,
   contextSoft: 0.6,
   contextUrgent: 0.85,
+  // Automatic handoff is on by default. Set autoHandoff: false to keep the
+  // pressure hint visible while only the manual button starts a handoff.
+  autoHandoff: true,
   handoffDir: '.dsh/handoffs',
   language: 'zh',
   // Empty = use the localized built-in wording in the Client half. A non-empty
@@ -161,6 +164,9 @@ function normalizeConfig(raw) {
   const contextWatch = clamp(finite(input.contextWatch, DEFAULTS.contextWatch), 0, 1)
   const contextSoft = clamp(Math.max(contextWatch, finite(input.contextSoft, DEFAULTS.contextSoft)), 0, 1)
   const contextUrgent = clamp(Math.max(contextSoft, finite(input.contextUrgent, DEFAULTS.contextUrgent)), 0, 1)
+  // Only an explicit false turns automatic handoff off; anything else (missing,
+  // true, or a non-boolean value) keeps the default on.
+  const autoHandoff = input.autoHandoff !== false
   const subagentMode = SUBAGENT_MODES.has(String(input.subagents ?? '').toLowerCase())
     ? String(input.subagents).toLowerCase()
     : DEFAULTS.subagents
@@ -174,6 +180,7 @@ function normalizeConfig(raw) {
     contextWatch,
     contextSoft,
     contextUrgent,
+    autoHandoff,
     handoffDir: typeof input.handoffDir === 'string' && input.handoffDir.trim() !== '' ? input.handoffDir.trim() : DEFAULTS.handoffDir,
     language: String(input.language ?? DEFAULTS.language).toLowerCase().startsWith('en') ? 'en' : 'zh',
     handoffPrompt: typeof input.handoffPrompt === 'string' ? input.handoffPrompt.trim().slice(0, HANDOFF_PROMPT_MAX) : DEFAULTS.handoffPrompt,
@@ -246,6 +253,8 @@ function pressureText(state, assessment, config) {
     lines.push('handoff: already completed in this session; do not call session_handoff again.')
   } else if (state.handoffPending.length > 0) {
     lines.push('handoff: a session_handoff call is already pending; do not start another.')
+  } else if (!config.autoHandoff) {
+    lines.push('handoff: automatic handoff is disabled (autoHandoff: false); only the manual button triggers it.')
   } else if (assessment.level === 'urgent') {
     lines.push('handoff: urgent — finish the current atomic action, then call session_handoff before starting anything new.')
   } else if (assessment.level === 'recommended') {
@@ -280,7 +289,7 @@ When the handoff request names a next-Session mode (for example \`agentPreset: "
 
 ${config.subagents === 'off' ? '' : `The handoff also snapshots this Session's subagents into the document. With \`subagents: "${config.subagents}"\`, still-running ones are ${config.subagents === 'interrupt' ? 'interrupted (fire-and-forget) so they stop spending tokens' : 'left running'}; the fresh Session receives a self-contained resume prompt for each unfinished subagent and respawns it with its own \`subagent\` tool. Do not rely on the fresh Session being able to message the old children directly.`}
 
-Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}%; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}%.`
+${config.autoHandoff ? `Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}%; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}%.` : 'Automatic handoff is disabled (`autoHandoff: false`): never call `session_handoff` on your own; only the user\'s manual handoff button triggers it.'}`
 }
 
 /** Render a bullet list, preserving multi-line items with indentation. */
@@ -1355,6 +1364,7 @@ function registerProjection(ctx, config, getPresets) {
           handoffSucceeded: state.handoffSucceeded,
           newSessionId: state.newSessionId ?? null,
           autoOpenNewSession: config.autoOpenNewSession,
+          autoHandoff: config.autoHandoff,
           handoffPrompt: config.handoffPrompt,
           presets: typeof getPresets === 'function' ? getPresets() : [],
         }

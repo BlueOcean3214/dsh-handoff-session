@@ -83,6 +83,10 @@ window.__ModuleLoader__.load({
         promptSourceConfig: '当前使用插件配置里的文案，点「编辑」可在这台设备上覆盖。',
         promptSave: '保存',
         promptReset: '恢复默认',
+        autoTitle: '自动交接',
+        autoOnState: '开',
+        autoOffState: '关',
+        autoHint: '由宿主插件配置 autoHandoff 决定，这里只展示当前生效值。',
       },
       en: {
         title: 'Session handoff',
@@ -133,6 +137,10 @@ window.__ModuleLoader__.load({
         promptSourceConfig: 'Using the wording from the plugin config. Edit it to override on this device.',
         promptSave: 'Save',
         promptReset: 'Reset',
+        autoTitle: 'Auto handoff',
+        autoOnState: 'On',
+        autoOffState: 'Off',
+        autoHint: 'Controlled by the plugin config (autoHandoff); this line only shows the effective value.',
       },
     }
 
@@ -388,6 +396,10 @@ window.__ModuleLoader__.load({
         setDraftPrompt(defaultPrompt)
       }, [defaultPrompt])
 
+      // Auto-handoff is Host config only (`autoHandoff` on the projection);
+      // the panel just shows the effective value, it cannot change it.
+      const autoOn = view?.autoHandoff !== false
+
       const requestHandoff = React.useCallback(() => {
         if (inputActions === undefined || succeeded) return
         let prompt = activePrompt
@@ -558,6 +570,17 @@ window.__ModuleLoader__.load({
                     ),
                   )
                 : h('p', { className: 'dsh-handoff-prompt-current' }, promptSource),
+            ),
+            h(
+              'div',
+              { className: 'dsh-handoff-mode' },
+              h(
+                'label',
+                { className: 'dsh-handoff-mode-label' },
+                t('autoTitle'),
+                h('strong', { className: 'dsh-handoff-auto-value' }, autoOn ? t('autoOnState') : t('autoOffState')),
+              ),
+              h('span', { className: 'dsh-handoff-mode-hint' }, t('autoHint')),
             ),
             h(
               'div',
@@ -769,6 +792,7 @@ window.__ModuleLoader__.load({
         font: inherit;
         font-size: 11px;
     }
+      .dsh-handoff-auto-value { font-weight: 600; color: var(--dsw-alias-label-primary, #1a1a1a); }
       .dsh-handoff-mode-hint { font-size: 10px; opacity: .75; }
       .dsh-handoff-metric-head {
         display: flex;
