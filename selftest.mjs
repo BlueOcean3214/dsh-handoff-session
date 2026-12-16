@@ -210,6 +210,8 @@ assert.ok(tool, 'tool registered')
 assert.ok(policySection, 'policy section registered')
 assert.ok(pressureContext, 'pressure context registered')
 assert.equal(tool.name, 'session_handoff')
+assert.equal(tool.parameters.properties.model, undefined, 'no model argument while handoffModels is empty')
+assert.deepEqual(projection.wire.view(state).models, [], 'the model roster is empty by default')
 assert.ok(tool.output.schema.properties.transcriptPath, 'output schema declares transcriptPath')
 assert.ok(tool.output.schema.required.includes('transcriptPath'), 'output schema requires transcriptPath')
 assert.ok(tool.output.schema.properties.subagents, 'output schema declares subagents')
@@ -634,6 +636,128 @@ workspaces.pop()
   assert.ok(!/handoff: recommended/.test(variantText), 'no automatic handoff instruction')
   assert.ok(variantPolicy, 'variant policy section registered')
   assert.match(variantPolicy.text, /never call `session_handoff` on your own/)
+}
+
+// Configuration variant: handoffModels drives the projection roster, the tool
+// schema, and the model argument. Garbage rows are dropped instead of half-accepted,
+// and a model the operator did not declare is refused before any Session is made.
+{
+  let rosterTool
+  let rosterProjection
+  const rosterWarnings = []
+  const modelSelections = []
+  const roster = {
+    effect(setup) {
+      const disposer = setup()
+      cleanup.push(disposer)
+      return disposer
+    },
+    logger: { warn(line) { rosterWarnings.push(String(line)) } },
+    sessionProjections: {
+      register(definition) {
+        rosterProjection = definition
+        return Promise.resolve({
+          stateOf() {
+            return state
+          },
+          readerFor() {
+            return () => state
+          },
+          async dispose() {},
+        })
+      },
+    },
+    systemPrompt: {
+      section() { return () => {} },
+      context() { return () => {} },
+    },
+    tools: {
+      register(definition) {
+        rosterTool = definition
+        return () => {}
+      },
+    },
+    agents: { currentInitiator: () => undefined },
+    sessionController: {
+      async create() {
+        return { sessionId: 'roster-session-1' }
+      },
+      async prompt() {
+        return { accepted: true }
+      },
+      async selectModel(request) {
+        modelSelections.push(request)
+        return { accepted: true }
+      },
+    },
+    get(name) {
+      if (name === 'sessionProjections') return this.sessionProjections
+      if (name === 'systemPrompt') return this.systemPrompt
+      if (name === 'tools') return this.tools
+      if (name === 'agents') return this.agents
+      if (name === 'sessionController') return this.sessionController
+      return undefined
+    },
+  }
+  await apply(roster, {
+    // A directory of its own: the plugin recovers earlier handoffs by scanning
+    // the handoff directory, and the default directory still holds the handoff
+    // the main fixture recorded for this same Session.
+    handoffDir: join(temp, 'roster-handoffs'),
+    handoffModels: [
+      { provider: 'local-0', model: 'qwen3.8', label: 'qwen3.8（本地）' },
+      { provider: 'local-0', model: 'qwen3.8' },
+      { provider: 'kimi-coding', model: ' k3-256k ' },
+      { provider: '', model: 'no-provider' },
+      { model: 'missing-provider' },
+      { provider: 'siliconflow' },
+      'local-0/qwen4',
+      null,
+      0,
+    ],
+  })
+  const normalized = [
+    { provider: 'local-0', model: 'qwen3.8' },
+    { provider: 'kimi-coding', model: 'k3-256k' },
+  ]
+  assert.ok(rosterTool, 'roster variant registered the tool')
+  assert.ok(rosterProjection, 'roster variant registered the projection')
+  // The projection exposes exactly the normalized pairs; the Client renders a
+  // missing label as provider/model, so no extra field is carried over.
+  assert.deepEqual(rosterProjection.wire.view(state).models, normalized)
+  // The model argument exists only because a roster was configured, and its
+  // description names the allowed pairs.
+  const modelParam = rosterTool.parameters.properties.model
+  assert.ok(modelParam, 'model parameter offered when handoffModels is configured')
+  assert.deepEqual(modelParam.required, ['provider', 'model'])
+  assert.equal(modelParam.additionalProperties, false)
+  assert.match(modelParam.description, /local-0\/qwen3\.8/)
+  assert.match(modelParam.description, /kimi-coding\/k3-256k/)
+  // A configured model switches the fresh Session onto it.
+  const rostered = await rosterTool.execute(
+    { summary: 'roster handoff', nextPrompt: 'roster handoff', model: { provider: 'local-0', model: 'qwen3.8' } },
+    { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+  )
+  assert.equal(rostered.status, 'created')
+  assert.deepEqual(modelSelections, [{ sessionId: 'roster-session-1', provider: 'local-0', model: 'qwen3.8' }])
+  // A pair outside the roster is refused, and nothing is switched.
+  await assert.rejects(
+    () => rosterTool.execute(
+      { summary: 'invented model', nextPrompt: 'invented model', model: { provider: 'openai', model: 'gpt-4o' } },
+      { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+    ),
+    /model openai\/gpt-4o is not one of the configured handoffModels \(local-0\/qwen3\.8, kimi-coding\/k3-256k\)/,
+  )
+  assert.equal(modelSelections.length, 1, 'the rejected call attempted no model switch')
+  // Without handoffModels a submitted model is refused too, so a stale Client
+  // cannot smuggle a model into a handoff on a profile that offers none.
+  await assert.rejects(
+    () => tool.execute(
+      { summary: 'no roster', nextPrompt: 'no roster', model: { provider: 'local-0', model: 'qwen3.8' } },
+      { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+    ),
+    /is not one of the configured handoffModels \(none configured\)/,
+  )
 }
 
 for (const dispose of cleanup.reverse()) dispose?.()

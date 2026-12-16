@@ -54,6 +54,10 @@ window.__ModuleLoader__.load({
         modeBroken: '（不可用）',
         modeDefault: '默认',
         modePrompt: '下个会话模式：{name}（agentPreset: "{id}"）。请在调用 session_handoff 时把 agentPreset 设为 "{id}"。',
+        model: '下个会话模型',
+        modelInherit: '继承当前默认',
+        modelHint: '新会话用这个模型启动',
+        modelPrompt: '下个会话模型：{label}（provider: "{provider}", model: "{model}"）。请在调用 session_handoff 时把 model 设为 {"provider": "{provider}", "model": "{model}"}。',
         threshold: '建议阈值',
         step1: '写入交接文档',
         step2: '开启新会话',
@@ -108,6 +112,10 @@ window.__ModuleLoader__.load({
         modeBroken: ' (unavailable)',
         modeDefault: 'default',
         modePrompt: 'Next session mode: {name} (agentPreset: "{id}"). When calling session_handoff, set agentPreset to "{id}".',
+        model: 'Next session model',
+        modelInherit: 'Inherit current default',
+        modelHint: 'The fresh session starts with this model',
+        modelPrompt: 'Next session model: {label} (provider: "{provider}", model: "{model}"). When calling session_handoff, set model to {"provider": "{provider}", "model": "{model}"}.',
         threshold: 'Suggested at',
         step1: 'Write the handoff',
         step2: 'Open a fresh session',
@@ -277,6 +285,7 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       const [sent, setSent] = React.useState(false)
       const [preset, setPreset] = React.useState('')
+      const [modelId, setModelId] = React.useState('')
       const [editing, setEditing] = React.useState(false)
       const [draftPrompt, setDraftPrompt] = React.useState('')
       const [customPrompt, setCustomPrompt] = React.useState(readStoredPrompt())
@@ -351,6 +360,9 @@ window.__ModuleLoader__.load({
       const presets = Array.isArray(view?.presets)
         ? view.presets.filter((row) => row !== null && typeof row === 'object' && typeof row.id === 'string' && row.id !== '')
         : []
+      const models = Array.isArray(view?.models)
+        ? view.models.filter((row) => row !== null && typeof row === 'object' && typeof row.provider === 'string' && typeof row.model === 'string')
+        : []
       const succeeded = view?.handoffSucceeded === true
       const pending = view?.handoffPending === true || sent
       const accent = succeeded ? LEVEL_COLOR.low : LEVEL_COLOR[level] ?? LEVEL_COLOR.low
@@ -411,11 +423,18 @@ window.__ModuleLoader__.load({
         if (chosen !== undefined && chosen.broken !== true) {
           prompt += `\n\n${t('modePrompt').replace('{name}', chosen.name ?? chosen.id).replaceAll('{id}', chosen.id)}`
         }
+        const chosenModel = models.find((row) => `${row.provider}/${row.model}` === modelId)
+        if (chosenModel !== undefined) {
+          prompt += `\n\n${t('modelPrompt')
+            .replace('{label}', chosenModel.label ?? `${chosenModel.provider}/${chosenModel.model}`)
+            .replaceAll('{provider}', chosenModel.provider)
+            .replaceAll('{model}', chosenModel.model)}`
+        }
         inputActions.setDraft(prompt)
         inputActions.submit()
         setSent(true)
         setOpen(false)
-      }, [activePrompt, inputActions, level, preset, presets, ratio, step, succeeded, t, turn])
+      }, [activePrompt, inputActions, level, modelId, models, preset, presets, ratio, step, succeeded, t, turn])
 
       const openNewSession = React.useCallback(() => {
         const id = view?.newSessionId
@@ -522,6 +541,33 @@ window.__ModuleLoader__.load({
                   ),
                 ),
                 h('span', { className: 'dsh-handoff-mode-hint' }, t('modeHint')),
+              ),
+            models.length > 0 &&
+              h(
+                'div',
+                { className: 'dsh-handoff-mode' },
+                h(
+                  'label',
+                  { className: 'dsh-handoff-mode-label' },
+                  t('model'),
+                  h(
+                    'select',
+                    {
+                      className: 'dsh-handoff-mode-select',
+                      value: modelId,
+                      onChange: (event) => setModelId(event.target.value),
+                    },
+                    h('option', { value: '' }, t('modelInherit')),
+                    ...models.map((row) =>
+                      h(
+                        'option',
+                        { key: `${row.provider}/${row.model}`, value: `${row.provider}/${row.model}` },
+                        row.label ?? `${row.provider}/${row.model}`,
+                      ),
+                    ),
+                  ),
+                ),
+                h('span', { className: 'dsh-handoff-mode-hint' }, t('modelHint')),
               ),
             h(
               'div',

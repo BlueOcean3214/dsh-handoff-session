@@ -120,6 +120,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 | `handoffPrompt` | 空 | “现在交接”发出去的指令文案；空 = 内置文案。支持 `{level}` `{pct}` `{turn}` `{step}` 占位符 |
 | `concludeTurn` | `true` | 交接成功后立刻结束旧回合 |
 | `autoOpenNewSession` | `true` | 交接成功后 Client 半自动切到新会话 |
+| `handoffModels` | 空数组 | 允许为下一个会话挑选的模型清单，每行 `{ provider, model }`；空 = 面板没有「下个会话模型」下拉框、`session_handoff` 也没有 `model` 参数，模型一律继承（详见「下个会话模型」） |
 | `transcript` | `true` | 额外导出一份可检索的完整转录旁路 |
 | `transcriptMaxChars` | `120000` | 转录字符上限，超出时省略中段 |
 | `transcriptReasoning` | `false` | 是否把模型 reasoning 也写进转录 |
@@ -169,11 +170,30 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 这个键只有 Host 侧一份配置，面板显示的是它算出来的生效值，不做每份浏览器各自一套的本机覆盖（那种开关会让面板显示的状态和宿主实际行为不一致）。
 - 和其余配置一样只在插件启动时读一次：改完把 bundle 关掉再打开（或重启 DSH）才生效。
 
+### 下个会话模型
+
+`handoffModels`（数组，默认空）列出允许用户为下一个会话挑选的模型，每行一对 `{ provider, model }`，id 必须是本机 DSH 里真实存在的那一对：
+
+```yaml
+config:
+  handoffModels:
+    - provider: <provider id>   # 与 DSH 模型列表里的 provider 一致
+      model: <model id>         # 该 provider 下的 model id
+    - provider: <另一个 provider>
+      model: <另一个 model>
+```
+
+- 空（默认）：面板不出现「下个会话模型」下拉框，`session_handoff` 也完全没有 `model` 参数——行为和以前一致，新会话继承当前模型。
+- 非空：面板出现「下个会话模型」下拉框，选项文字是 `provider/model`，首项是「继承当前默认」（不传 `model`）。选了某一项时，发出去的指令末尾会附上“下个会话模型：…”一行，模型调用 `session_handoff` 时带上这个可选参数。
+- 传进来的 `model` 必须命中清单里的某一对，否则在写交接文档、建会话之前就被拒绝，错误信息里列出允许的取值（也提示可以干脆不传 `model` 改为继承）。清单本身在读取时会做规范化：`provider` 或 `model` 为空、整行不是对象的行丢掉，重复的 `provider/model` 只留一条，多余的键（例如 `label`）忽略。
+- 真正的切换发生在新会话建好之后、发续接提示之前，走 `sessionController.selectModel`。宿主没暴露这个方法、或该调用报错时，只在 Host 日志留一行 warning，新会话沿用继承到的模型，交接本身照常成功。
+- 和其余配置一样只在插件启动时读一次：改完把 bundle 关掉再打开（或重启 DSH）才生效。
+
 ## 兼容性
 
 - `package.json` 声明 `engines.dsh: ">=0.2.0-rc.2 <0.4.0-0"`、`engines.node: ">=20"`；当前真机验证用的是 DSH 桌面版 `0.3.0-rc.2`，0.2.0/0.2.1 旧投影 API 通过自测模拟验证。DSH 0.4.0 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下，而不是装上去再炸宿主。
 - 插件激活硬依赖 `tools`、`systemPrompt` 与 `sessionProjections` 三个服务（0.2.2+/0.3 先 `await` 投影注册再用返回 handle 读取；0.2.0/0.2.1 的 `register()` 返回同步 disposer，状态改走 registry 级 `stateOf(session, key)` 兼容读取）；其余服务（`sessionController` / `sessionQuery` / `sessionPersistence` / `subagents` / `workspaceRegistry` / `agentPresets`）都是可选解析（`ctx.get()` 优先，取不到再回落到同名属性）。
-- 可选服务缺失时的降级行为：没有 `subagents` → 交接照常，文档里不出现子智能体小节；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用。
+- 可选服务缺失时的降级行为：没有 `subagents` → 交接照常，文档里不出现子智能体小节；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用；没有 `sessionController.selectModel` → “下个会话模型”照常能选，但新会话沿用继承到的模型，Host 日志留一行 warning。
 - 唯一硬失败是 `sessionController`（`create` / `prompt`）：没有它就无法开新会话，工具会直接报错并说明“这个 DSH 版本还没被支持”，且在任何写盘之前失败，不会留下半份交接文档。
 - Client 半只硬依赖 `slots`；`conversation.composer.dock` 槽不存在时状态栏不显示，Host 侧交接仍然可用。
 - 报兼容问题时请附上 DSH 版本（桌面版看 `关于`，或读 `%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 里的 `desktopVersion`）和插件版本。

@@ -216,7 +216,7 @@ if (collapsedBar.props.style.color.includes('label-secondary')) {
 
 // Expanded popover (force every useState call: open=true, sent=false, preset=ptc).
 let draft
-stateQueue.push(true, false, 'ptc')
+stateQueue.push(true, false, 'ptc', '')
 const expanded = render({ inputActions: { setDraft: (value) => { draft = value }, submit() {} } })
 const expandedText = JSON.stringify(expanded)
 if (!expandedText.includes('dsh-handoff-pop')) throw new Error('expanded render missing popover')
@@ -247,7 +247,7 @@ if (typeof draft !== 'string' || !draft.includes('agentPreset: "ptc"')) {
 const PROMPT_KEY = 'dsh-handoff-session.handoffPrompt'
 store.set(PROMPT_KEY, '自定义：等级 {level}，上下文 {pct}，第 {turn} 轮第 {step} 步')
 let customDraft
-stateQueue.push(true, false, '')
+stateQueue.push(true, false, '', '')
 const customExpanded = render({ inputActions: { setDraft: (value) => { customDraft = value }, submit() {} } })
 findPrimary(customExpanded).props.onClick()
 if (typeof customDraft !== 'string' || !customDraft.startsWith('自定义：等级 建议交接，上下文 62%，第 21 轮第 520 步')) {
@@ -257,7 +257,7 @@ store.delete(PROMPT_KEY)
 
 // Without a saved edit the Host config wording is used, still with placeholders.
 let configDraft
-stateQueue.push(true, false, '')
+stateQueue.push(true, false, '', '')
 const configExpanded = render({
   useProjection: () => ({ ...view, handoffPrompt: 'CFG {pct} / {turn}' }),
   inputActions: { setDraft: (value) => { configDraft = value }, submit() {} },
@@ -268,7 +268,7 @@ if (typeof configDraft !== 'string' || !configDraft.startsWith('CFG 62% / 21')) 
 }
 
 // The editor renders a textarea, and Save writes the wording to this device.
-stateQueue.push(true, false, '', true, '保存我 {level}')
+stateQueue.push(true, false, '', '', true, '保存我 {level}')
 const editingRender = render({})
 const editingText = JSON.stringify(editingRender)
 if (!editingText.includes('dsh-handoff-prompt-input')) throw new Error('prompt editor missing textarea')

@@ -35,6 +35,11 @@ const DEFAULTS = Object.freeze({
   // Automatic handoff is on by default. Set autoHandoff: false to keep the
   // pressure hint visible while only the manual button starts a handoff.
   autoHandoff: true,
+  // Models the handoff panel may offer for the fresh Session, as { provider,
+  // model } rows declared in the profile config. Empty by default: no picker in
+  // the panel, no `model` argument on the tool, so a handoff always inherits the
+  // current model. Only declare pairs this profile can actually select.
+  handoffModels: Object.freeze([]),
   handoffDir: '.dsh/handoffs',
   language: 'zh',
   // Empty = use the localized built-in wording in the Client half. A non-empty
@@ -152,6 +157,48 @@ function clamp(value, minimum, maximum) {
   return Math.min(maximum, Math.max(minimum, value))
 }
 
+/**
+ * Normalize the `handoffModels` roster: keep only rows with a non-empty string
+ * provider and model, trim them, and drop repeated provider/model pairs. Anything
+ * else in the configured array (strings, nulls, partial rows) is discarded rather
+ * than half-accepted, because a half-row cannot be selected and would show up in
+ * the panel as a dead option.
+ */
+function normalizeHandoffModels(raw) {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const models = []
+  for (const row of raw) {
+    if (row === null || typeof row !== 'object') continue
+    const provider = typeof row.provider === 'string' ? row.provider.trim() : ''
+    const model = typeof row.model === 'string' ? row.model.trim() : ''
+    if (provider === '' || model === '') continue
+    const key = `${provider}/${model}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    models.push({ provider, model })
+  }
+  return models
+}
+
+/**
+ * The `model` tool parameter, built from the configured roster so the model face
+ * of the tool only ever names pairs this profile can actually select.
+ */
+function handoffModelParameter(models) {
+  const pairs = models.map((row) => `${row.provider}/${row.model}`)
+  return {
+    type: 'object',
+    description: `Model for the fresh Session, chosen by the user in the handoff panel. Must be one of: ${pairs.join(', ')}. Omit to inherit the current default model.`,
+    properties: {
+      provider: { type: 'string', description: `Provider id; one of: ${[...new Set(models.map((row) => row.provider))].join(', ')}.` },
+      model: { type: 'string', description: `Model id; one of: ${pairs.join(', ')} (pair it with its own provider).` },
+    },
+    required: ['provider', 'model'],
+    additionalProperties: false,
+  }
+}
+
 /** Normalize the bundle config once; patch rows may be partial or absent. */
 function normalizeConfig(raw) {
   const input = raw !== null && typeof raw === 'object' ? raw : {}
@@ -181,6 +228,7 @@ function normalizeConfig(raw) {
     contextSoft,
     contextUrgent,
     autoHandoff,
+    handoffModels: normalizeHandoffModels(input.handoffModels),
     handoffDir: typeof input.handoffDir === 'string' && input.handoffDir.trim() !== '' ? input.handoffDir.trim() : DEFAULTS.handoffDir,
     language: String(input.language ?? DEFAULTS.language).toLowerCase().startsWith('en') ? 'en' : 'zh',
     handoffPrompt: typeof input.handoffPrompt === 'string' ? input.handoffPrompt.trim().slice(0, HANDOFF_PROMPT_MAX) : DEFAULTS.handoffPrompt,
@@ -1005,6 +1053,10 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
           type: 'string',
           description: 'Agent preset id for the fresh Session, chosen by the user in the handoff panel. Omit to inherit the current Session preset.',
         },
+        // Only offered when the operator configured a roster. With an empty
+        // roster the argument does not exist, so neither the model face nor a
+        // stale Client can hand off onto a model nobody declared.
+        ...(config.handoffModels.length > 0 ? { model: handoffModelParameter(config.handoffModels) } : {}),
       },
       required: ['summary', 'nextPrompt'],
       additionalProperties: false,
@@ -1096,8 +1148,22 @@ async function performHandoff(options) {
   const requestedPreset = typeof args?.agentPreset === 'string' && args.agentPreset.trim() !== ''
     ? args.agentPreset.trim()
     : undefined
+  const requestedModel = args?.model !== null && typeof args?.model === 'object'
+    && typeof args.model.provider === 'string' && args.model.provider.trim() !== ''
+    && typeof args.model.model === 'string' && args.model.model.trim() !== ''
+    ? { provider: args.model.provider.trim(), model: args.model.model.trim() }
+    : undefined
   if (summary === '') throw new Error('session_handoff requires a non-empty summary')
   if (nextPrompt === '') throw new Error('session_handoff requires a non-empty nextPrompt')
+  // A requested model must be one the operator offered. Accepting an unknown
+  // pair would either fail inside the Host or, worse, hand the user a Session on
+  // another model than the one they picked, so refuse the call and name the
+  // allowed values instead.
+  if (requestedModel !== undefined
+    && !config.handoffModels.some((row) => row.provider === requestedModel.provider && row.model === requestedModel.model)) {
+    const allowed = config.handoffModels.map((row) => `${row.provider}/${row.model}`).join(', ') || 'none configured'
+    throw new Error(`session_handoff: model ${requestedModel.provider}/${requestedModel.model} is not one of the configured handoffModels (${allowed}). Omit the model argument to inherit the current model, or add that pair to handoffModels.`)
+  }
 
   // A handoff cannot continue without creating and seeding a Session. Check this
   // before writing any file so an unsupported Host leaves nothing half-done.
@@ -1223,6 +1289,22 @@ async function performHandoff(options) {
     await writeFile(handoffPath, `${markdown.trimEnd()}\n\n- ${labels.newSession}: \`${created.sessionId}\`\n`, 'utf8')
   } catch (error) {
     ctx.logger?.warn?.(`session_handoff could not record the new Session id in the handoff document: ${String(error)}`)
+  }
+
+  // Switch model if the user selected one, before sending the continuation
+  // prompt. selectModel is optional like the other Host services this feature
+  // reaches: when the build does not expose it, say so in the log and let the
+  // fresh Session keep the model it inherited - the handoff itself succeeded.
+  if (requestedModel !== undefined) {
+    if (typeof sessionController.selectModel === 'function') {
+      try {
+        await sessionController.selectModel({ sessionId: created.sessionId, ...requestedModel })
+      } catch (error) {
+        ctx.logger?.warn?.(`session_handoff: could not switch model to ${requestedModel.provider}/${requestedModel.model}: ${String(error)}`)
+      }
+    } else {
+      ctx.logger?.warn?.(`session_handoff: this DSH build exposes no sessionController.selectModel; the fresh Session keeps its inherited model (requested ${requestedModel.provider}/${requestedModel.model})`)
+    }
   }
 
   const continuation = buildContinuationPrompt({
@@ -1367,6 +1449,7 @@ function registerProjection(ctx, config, getPresets) {
           autoHandoff: config.autoHandoff,
           handoffPrompt: config.handoffPrompt,
           presets: typeof getPresets === 'function' ? getPresets() : [],
+          models: config.handoffModels,
         }
       },
     },
