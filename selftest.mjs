@@ -760,6 +760,139 @@ workspaces.pop()
   )
 }
 
+// Feature variant: the project name. A projectName argument names the fresh
+// Session (through sessionController.rename) and leads the continuation prompt;
+// without it the name is derived from the folder layout or from the summary, and
+// the Host is never asked to rename a Session the user did not name.
+{
+  let nameTool
+  const nameCreates = []
+  const namePrompts = []
+  const nameRenames = []
+  const nameWarnings = []
+  // A top-level Session whose cwd is whatever the case needs; the header carries
+  // no parent, so the tool accepts it like any other handoff source.
+  const named = (id, cwd) => ({
+    id,
+    header: { version: 1, createdAt: 1, cwd, isSeeded: false },
+    snapshotEvents() {
+      return []
+    },
+  })
+  const execFor = (source) => ({
+    agent: { session: source },
+    signal: new AbortController().signal,
+    concludeTurn() {},
+  })
+  const nameVariant = {
+    effect(setup) {
+      const disposer = setup()
+      cleanup.push(disposer)
+      return disposer
+    },
+    logger: { warn(line) { nameWarnings.push(String(line)) } },
+    sessionProjections: {
+      register() {
+        return Promise.resolve({
+          stateOf() {
+            return state
+          },
+          readerFor() {
+            return () => state
+          },
+          async dispose() {},
+        })
+      },
+    },
+    systemPrompt: {
+      section() { return () => {} },
+      context() { return () => {} },
+    },
+    tools: {
+      register(definition) {
+        nameTool = definition
+        return () => {}
+      },
+    },
+    agents: { currentInitiator: () => undefined },
+    sessionController: {
+      async create(request) {
+        nameCreates.push(request)
+        return { sessionId: 'named-session-1' }
+      },
+      async prompt(request) {
+        namePrompts.push(request)
+        return { accepted: true }
+      },
+      async rename(request) {
+        nameRenames.push(request)
+        return { accepted: true }
+      },
+    },
+    get(name) {
+      if (name === 'sessionProjections') return this.sessionProjections
+      if (name === 'systemPrompt') return this.systemPrompt
+      if (name === 'tools') return this.tools
+      if (name === 'agents') return this.agents
+      if (name === 'sessionController') return this.sessionController
+      return undefined
+    },
+  }
+  await apply(nameVariant, {
+    // A directory of its own: the plugin recovers earlier handoffs by scanning
+    // the handoff directory, and the default directory still holds the handoffs
+    // the main fixture recorded.
+    handoffDir: join(temp, 'project-name-handoffs'),
+  })
+  assert.ok(nameTool, 'project-name variant registered the tool')
+  const firstLine = (request) => String(request.content[0].text).split('\n')[0]
+
+  // A Session working in a project folder under a `workspaces` root is named by
+  // that folder, and no rename is requested: the name only informs the prompt.
+  const projectCwd = join(temp, 'workspaces', 'gatenet-v3')
+  const fromFolder = await nameTool.execute(
+    { summary: 'v3 的进度已经落库，待办见文档', nextPrompt: 'continue the v3 work' },
+    execFor(named('named-folder-1', projectCwd)),
+  )
+  assert.equal(fromFolder.status, 'created')
+  assert.equal(namePrompts.length, 1, 'the continuation prompt was sent')
+  assert.equal(firstLine(namePrompts[0]), '你正在接手项目「gatenet-v3」的交接会话。')
+  assert.equal(namePrompts[0].sessionId, 'named-session-1')
+  assert.deepEqual(nameCreates[0], { cwd: projectCwd }, 'the fresh Session keeps the project cwd')
+  assert.deepEqual(nameRenames, [], 'no rename without a projectName argument')
+
+  // When the folder says nothing about the project, the summary names it instead.
+  await nameTool.execute(
+    { summary: '接着做项目「密钥本」的轮换流程', nextPrompt: 'continue the vault work' },
+    execFor(named('named-summary-1', temp)),
+  )
+  assert.equal(firstLine(namePrompts[1]), '你正在接手项目「密钥本」的交接会话。')
+  assert.deepEqual(nameRenames, [], 'a derived name never renames the Session')
+
+  // A projectName argument wins over any derivation, is trimmed, and renames the
+  // Session the Host just created - here a cwd whose own name is unusable.
+  const explicit = await nameTool.execute(
+    { summary: 'explicit handoff', nextPrompt: 'continue', projectName: '  密钥本 ' },
+    execFor(named('named-explicit-1', join(temp, 'workspaces'))),
+  )
+  assert.equal(explicit.status, 'created')
+  assert.equal(firstLine(namePrompts[2]), '你正在接手项目「密钥本」的交接会话。')
+  assert.deepEqual(nameRenames, [{ sessionId: 'named-session-1', title: '密钥本' }], 'the trimmed name renames the new Session')
+  assert.deepEqual(nameWarnings, [], 'the rename needed no warning')
+
+  // A DSH build without sessionController.rename still hands off: the prompt
+  // keeps the name, the title is simply left as the Host made it.
+  delete nameVariant.sessionController.rename
+  const namelessHost = await nameTool.execute(
+    { summary: 'rename-less handoff', nextPrompt: 'continue', projectName: 'gatenet-v3' },
+    execFor(named('named-noname-1', join(temp, 'workspaces', 'gatenet-v3'))),
+  )
+  assert.equal(namelessHost.status, 'created')
+  assert.equal(nameRenames.length, 1, 'nothing was renamed on a build without rename')
+  assert.equal(firstLine(namePrompts[3]), '你正在接手项目「gatenet-v3」的交接会话。')
+  assert.deepEqual(nameWarnings, [], 'a missing rename service is not worth a warning')
+}
+
 for (const dispose of cleanup.reverse()) dispose?.()
 await rm(temp, { recursive: true, force: true })
 console.log('selftest: ok')

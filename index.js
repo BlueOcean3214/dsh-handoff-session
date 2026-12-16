@@ -17,7 +17,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
@@ -330,6 +330,8 @@ When the level is \`recommended\` or \`urgent\` AND the work is at a durable che
 - the next unit of work can be stated without re-reading the whole conversation.
 
 Before calling, fill the handoff completely: goal, current state, completed work, remaining work, decisions and constraints, key files, verification, and a self-contained next prompt. The next Session cannot see this conversation, so the next prompt must stand on its own.
+
+**Important: Extract project name from README.** Before calling \`session_handoff\`, read the README file (README.md, README.rst, README.txt, etc.) in the project directory to extract the project name. Pass it as the \`projectName\` argument. This will set the new Session's title and opening line. If no README exists, infer from the project folder name or conversation context.
 
 \`session_handoff\` writes a Markdown handoff plus a searchable transcript sidecar, opens a fresh Session in the same working directory, sends the continuation prompt, and ends this turn. The fresh Session reads the handoff first and greps the transcript only when a detail is missing. After it returns successfully, stop: the new Session has already started. Do not call it mid-step, do not call it for a trivial session, and never call it from a subagent Session.
 
@@ -777,9 +779,41 @@ function buildHandoffMarkdown(options) {
   return lines.join('\n')
 }
 
+/**
+ * Resolve the project name for the continuation prompt.
+ *
+ * The session cwd is often the workspace root (e.g. D:\_dev), not the actual
+ * project folder. When the cwd is the workspace root, try to find the project
+ * name from the summary content or fall back to the workspace root's own name.
+ */
+function projectNameOf(cwd, summary) {
+  const name = basename(cwd)
+  // If the cwd itself is the `workspaces` root, there is no project folder to
+  // name; fall back to the workspace root's own name.
+  if (name.toLowerCase() === 'workspaces') return name
+  // If a parent directory is named `workspaces`, the folder directly under it
+  // is the project — that is exactly `name`.
+  // If the cwd is the workspace root (not a project folder), try to extract
+  // the project name from the summary text. Look for patterns like:
+  //   项目「XXX」 / 项目「XXX」 / project "XXX" / Project: XXX
+  if (typeof summary === 'string' && summary !== '') {
+    const patterns = [
+      /项目「([^」]+)」/,
+      /项目"([^"]+)"/,
+      /project\s+"([^"]+)"/i,
+      /Project:\s*(.+)/i,
+    ]
+    for (const re of patterns) {
+      const m = summary.match(re)
+      if (m && m[1]) return m[1].trim()
+    }
+  }
+  return name
+}
+
 /** Build the first user message for the fresh Session. */
 function buildContinuationPrompt(options) {
-  const { handoffPath, summary, nextPrompt, config, transcriptPath, subagents } = options
+  const { handoffPath, summary, nextPrompt, config, transcriptPath, subagents, cwd, projectName } = options
   const transcriptNote = typeof transcriptPath === 'string' && transcriptPath !== ''
     ? (config.language === 'en'
       ? `\n\nIf a detail is missing from the handoff document, search the full transcript on demand (do not load it whole):\n${transcriptPath}`
@@ -787,7 +821,7 @@ function buildContinuationPrompt(options) {
     : ''
   const takeoverNote = subagentTakeoverText(subagents, config)
   if (config.language === 'en') {
-    return `You are taking over a session through a handoff.
+    return `You are taking over a handoff session for project "${projectName ?? projectNameOf(cwd, summary)}".
 
 Read the handoff document first:
 ${handoffPath}
@@ -804,7 +838,7 @@ Requirements:
 Continuation prompt:
 ${nextPrompt}`
   }
-  return `你正在接手一个已经交接的会话。
+  return `你正在接手项目「${projectName ?? projectNameOf(cwd, summary)}」的交接会话。
 
 请先阅读交接文档：
 ${handoffPath}
@@ -1057,6 +1091,10 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
         // roster the argument does not exist, so neither the model face nor a
         // stale Client can hand off onto a model nobody declared.
         ...(config.handoffModels.length > 0 ? { model: handoffModelParameter(config.handoffModels) } : {}),
+        projectName: {
+          type: 'string',
+          description: 'The project name to use for the new Session title and continuation prompt opening line. IMPORTANT: Before calling this tool, read the README.md file (or README.rst, README.txt, etc.) in the project directory to extract the project name. If no README exists or the name cannot be determined, infer from the project folder name or conversation context. If omitted, falls back to the cwd basename.',
+        },
       },
       required: ['summary', 'nextPrompt'],
       additionalProperties: false,
@@ -1144,6 +1182,9 @@ async function performHandoff(options) {
 
   const summary = String(args?.summary ?? '').trim()
   const nextPrompt = String(args?.nextPrompt ?? '').trim()
+  const projectName = typeof args?.projectName === 'string' && args.projectName.trim() !== ''
+    ? args.projectName.trim()
+    : undefined
   const forceNew = args?.forceNew === true
   const requestedPreset = typeof args?.agentPreset === 'string' && args.agentPreset.trim() !== ''
     ? args.agentPreset.trim()
@@ -1307,6 +1348,15 @@ async function performHandoff(options) {
     }
   }
 
+  // Rename the new Session if projectName is provided.
+  if (projectName !== undefined && typeof sessionController.rename === 'function') {
+    try {
+      await sessionController.rename({ sessionId: created.sessionId, title: projectName })
+    } catch (error) {
+      ctx.logger?.warn?.(`session_handoff: could not rename new Session to "${projectName}": ${String(error)}`)
+    }
+  }
+
   const continuation = buildContinuationPrompt({
     handoffPath,
     summary: normalized.summary,
@@ -1314,6 +1364,8 @@ async function performHandoff(options) {
     config,
     transcriptPath,
     subagents,
+    cwd,
+    projectName,
   })
   try {
     await sessionController.prompt(
