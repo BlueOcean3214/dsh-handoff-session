@@ -190,6 +190,9 @@ window.__ModuleLoader__.load({
         autoFailed: '保存失败：{reason}',
         autoNoService: '这个 DSH 版本没有向插件开放设置读写，只能改配置文件。',
         autoNoRow: 'DSH 设置里还没有这个插件的配置项，请先改配置文件。',
+        autoRevision: '（设置修订号 {rev}）',
+        autoUnconfirmed: '写入被接受了，但 DSH 设置读回的还是旧值：宿主没有取到这次修改，开关按宿主确认的值显示。',
+        autoUnreadable: '写入被接受了，但读不回 DSH 设置当前的值，无法确认宿主是否已经生效。',
         modelFromCatalog: '清单来自 DSH 当前可用的模型。',
         modelFromFallback: '读不到模型清单，这里只能列内置的备用模型。',
         modelEmpty: '读不到任何模型，新会话只能继承当前默认模型。',
@@ -260,6 +263,9 @@ window.__ModuleLoader__.load({
         autoFailed: 'Save failed: {reason}',
         autoNoService: 'This DSH build does not let plugins write settings; edit the config file instead.',
         autoNoRow: 'The DSH settings do not carry this plugin yet; edit the config file instead.',
+        autoRevision: ' (settings revision {rev})',
+        autoUnconfirmed: 'The write was accepted, but the DSH settings still report the old value: the host did not pick up this change, so the switch shows what the host confirms.',
+        autoUnreadable: 'The write was accepted, but the current value could not be read back from the DSH settings, so it is unknown whether the host applied it.',
         modelFromCatalog: 'Listed from the models DSH can use right now.',
         modelFromFallback: 'The model catalog was unreachable; only the built-in fallback pair is listed.',
         modelEmpty: 'No model could be read; the fresh session can only inherit the current default.',
@@ -560,23 +566,40 @@ window.__ModuleLoader__.load({
       // Auto-handoff is a real setting: the panel reads the row the settings page
       // edits and writes it back. `view.autoHandoff` (which already carries the
       // Host's live value) is only the fallback while no read has landed.
+      // While a write is in flight the panel shows the value it asked for, so a
+      // click is never invisible; as soon as the re-read lands the host's own answer
+      // wins - including the case where it did NOT change, which is then said out
+      // loud instead of leaving a stale label up.
       const autoFromSettings = typeof autoState?.value === 'boolean'
+      const autoPending = typeof autoState?.pending === 'boolean' ? autoState.pending : undefined
       const autoBusy = autoState?.busy === true
-      const autoOn = autoFromSettings ? autoState.value : view?.autoHandoff !== false
-      const autoNote = autoBusy
+      const autoOn = autoPending !== undefined
+        ? autoPending
+        : autoFromSettings ? autoState.value : view?.autoHandoff !== false
+      const autoError = autoState?.error === undefined || autoState.error === null ? '' : String(autoState.error)
+      const autoUnconfirmed = autoState?.unconfirmed === 'old' || autoState?.unconfirmed === 'unknown'
+      const autoRevision = typeof autoState?.revision === 'number' ? t('autoRevision').replace('{rev}', String(autoState.revision)) : ''
+      let autoNote = autoBusy
         ? t('autoSaving')
-        : autoState?.error !== undefined && autoState.error !== null
-          ? String(autoState.error)
-          : autoFromSettings
-            ? t('autoFromSettings')
-            : view?.autoHandoffSource === 'volatile'
-              ? t('autoFromVolatile')
-              : t('autoFromConfig')
+        : autoError !== ''
+          ? autoError
+          : autoState?.unconfirmed === 'old'
+            ? t('autoUnconfirmed')
+            : autoState?.unconfirmed === 'unknown'
+              ? t('autoUnreadable')
+              : autoFromSettings
+                ? t('autoFromSettings')
+                : view?.autoHandoffSource === 'volatile'
+                  ? t('autoFromVolatile')
+                  : t('autoFromConfig')
+      if (autoRevision !== '' && !autoBusy && autoError === '' && (autoFromSettings || autoUnconfirmed)) {
+        autoNote += autoRevision
+      }
 
-      const readAutoState = React.useCallback(async () => {
+      const readAutoState = React.useCallback(async (expected) => {
         const settings = getSettings?.()
         if (settings === undefined || typeof settings.describe !== 'function') {
-          setAutoState({ value: null, revision: undefined, error: t('autoNoService'), busy: false })
+          setAutoState({ value: null, revision: undefined, error: t('autoNoService'), busy: false, pending: undefined })
           return
         }
         try {
@@ -584,18 +607,31 @@ window.__ModuleLoader__.load({
           // `remote.settings` answers with a RemoteResult; a bare host-side list
           // still passes through unwrapRemote untouched.
           const value = typeof row?.value?.autoHandoff === 'boolean' ? row.value.autoHandoff : null
+          const revision = typeof row?.revision === 'number' ? row.revision : undefined
+          if (value === null && expected !== undefined) {
+            // The write came back without an error but the settings document will
+            // not say what it holds now: report it as unconfirmed, do not claim it.
+            setAutoState({ value: null, revision, error: undefined, busy: false, pending: undefined, unconfirmed: 'unknown' })
+            return
+          }
           setAutoState({
             value,
-            revision: typeof row?.revision === 'number' ? row.revision : undefined,
+            revision,
             error: value === null ? t('autoNoRow') : undefined,
             busy: false,
+            pending: undefined,
+            unconfirmed: value !== null && expected !== undefined && value !== expected ? 'old' : undefined,
           })
         } catch (error) {
           setAutoState({
             value: null,
             revision: undefined,
-            error: t('autoFailed').replace('{reason}', String(error)),
+            error: expected === undefined
+              ? t('autoFailed').replace('{reason}', String(error))
+              : `${t('autoUnreadable')} - ${String(error)}`,
             busy: false,
+            pending: undefined,
+            unconfirmed: expected === undefined ? undefined : 'unknown',
           })
         }
       }, [getSettings, t])
@@ -619,28 +655,44 @@ window.__ModuleLoader__.load({
       }, [getModels, t])
 
       // Reading only when the popover opens keeps the strip chatty-free: nobody
-      // needs a catalog poll for a panel that is closed.
+      // needs a catalog poll for a panel that is closed. Coming back to the window
+      // re-reads, so a value changed elsewhere - or one the host applied late -
+      // shows up without a timer spinning in the background.
       React.useEffect(() => {
         if (!open) return undefined
         void readAutoState()
         void readModelList()
-        return undefined
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+        const onFocus = () => {
+          void readAutoState()
+          void readModelList()
+        }
+        window.addEventListener('focus', onFocus)
+        return () => {
+          if (typeof window.removeEventListener === 'function') window.removeEventListener('focus', onFocus)
+        }
       }, [open, readAutoState, readModelList])
 
       const toggleAutoHandoff = React.useCallback(() => {
         const settings = getSettings?.()
         if (settings === undefined || (typeof settings.mutate !== 'function' && typeof settings.update !== 'function')) {
-          setAutoState((prev) => ({ ...(prev ?? {}), error: t('autoNoService') }))
+          setAutoState((prev) => ({ ...(prev ?? {}), error: t('autoNoService'), pending: undefined }))
           return
         }
         const next = !autoOn
-        setAutoState((prev) => ({ ...(prev ?? {}), busy: true, error: undefined }))
+        // Optimistic: the label and aria state flip the moment the user clicks, so
+        // the click is never invisible. `readAutoState(next)` below replaces it with
+        // what the host actually holds.
+        setAutoState((prev) => ({ ...(prev ?? {}), pending: next, busy: true, error: undefined, unconfirmed: undefined }))
         saveAutoHandoff(settings, next, autoState?.revision)
-          .then(() => readAutoState())
+          .then(() => readAutoState(next))
           .catch((error) => {
+            // Rejected: drop the optimistic value so the display returns to the last
+            // state the host confirmed, and show the host's reason.
             setAutoState((prev) => ({
               ...(prev ?? {}),
               busy: false,
+              pending: undefined,
               error: t('autoFailed').replace('{reason}', String(error)),
             }))
           })

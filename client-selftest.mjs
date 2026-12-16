@@ -16,6 +16,13 @@ const source = readFileSync(join(here, 'client.js'), 'utf8')
 
 let loaded
 const stateQueue = []
+// Which useState slot the render currently asks about, plus whatever a setter has
+// committed for a slot since the last seed. SLOT_EMPTY in a seed means "this slot is
+// not scripted for this render, use the committed value or the component's own
+// initial".
+const SLOT_EMPTY = Symbol('state-slot-empty')
+let hookCursor = 0
+const stateOverrides = []
 // Every useState write the component attempts, in order: the only way to see what
 // an asynchronous read decided in a stub that never re-renders.
 const stateWrites = []
@@ -47,9 +54,22 @@ const React = {
     return { type, props: merged }
   },
   useState(initial) {
+    // A slot may be seeded for one render (stateQueue) or carry the value a setter
+    // committed during an earlier render (stateOverrides). Seeds win over commits so
+    // a scenario always starts from the state it asked for; once the scenario drives
+    // a click, the committed value is what the next render must show - that is the
+    // only way to prove the panel repaints itself instead of waiting for a reload.
+    const slot = hookCursor++
     const forced = stateQueue.shift()
-    const value = forced === undefined ? initial : forced
-    return [value, (next) => stateWrites.push({ base: value, next: typeof next === 'function' ? next(value) : next })]
+    const committed = slot < stateOverrides.length ? stateOverrides[slot] : undefined
+    const value = forced === undefined || forced === SLOT_EMPTY
+      ? (committed === undefined ? initial : committed)
+      : forced
+    return [value, (next) => {
+      const resolved = typeof next === 'function' ? next(value) : next
+      stateOverrides[slot] = resolved
+      stateWrites.push({ base: value, next: resolved })
+    }]
   },
   useEffect(fn) {
     // Effects run once, eagerly, the way a mount does: the panel kicks its reads
@@ -188,6 +208,10 @@ const view = {
 }
 
 function render(props) {
+  // A render walks the hook slots in order, so the cursor restarts here; anything a
+  // setter committed since the scenario's seed then flows back into the render - the
+  // only way to see the panel repaint itself.
+  hookCursor = 0
   return registration.component({
     sessionId: 'session-test',
     useProjection: () => view,
@@ -531,6 +555,86 @@ const rejected = stateWrites.map((entry) => entry.next).reverse().find((value) =
 if (rejected === undefined) throw new Error('a rejected settings write must be surfaced')
 if (!rejected.error.includes('settings/rejected') || !rejected.error.includes('this bundle may not write settings')) {
   throw new Error(`the rejection code and reason must reach the panel: ${rejected.error}`)
+}
+
+// The reported defect: after a click the switch kept showing the pre-click label.
+// The display has to flip at once and then show whatever the Host confirms - and when
+// the Host did not pick the change up, the panel has to say so instead of leaving a
+// false 「开」 up.
+// A re-render needs its seed again (the queue is drained after one render): keep the
+// scripted slots, hand the rest back to whatever the component committed itself.
+const repaintSeed = () => stateQueue.push(true, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY)
+remoteServices.settings = {
+  describe: async () => ({ ok: true, data: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 9 }] } }),
+  mutate: async (ns, patch, revision) => { settingsCalls.push({ ns, patch, revision }) },
+}
+stateQueue.push(true, false, '', '', false, '', '', { value: false, revision: 7 }, null)
+const beforeClick = findByRole(render({}), 'switch')
+if (beforeClick.props['aria-checked'] !== 'false') {
+  throw new Error('the repaint scenario must start on the host-confirmed closed state')
+}
+beforeClick.props.onClick()
+// No answer has come back yet: the panel must already show the state it asked for,
+// otherwise the click looks dead exactly the way the user reported.
+repaintSeed()
+const optimisticNode = render({})
+if (findByRole(optimisticNode, 'switch').props['aria-checked'] !== 'true') {
+  throw new Error('the click must be visible immediately, before the host answers')
+}
+if (!JSON.stringify(optimisticNode).includes('保存中')) throw new Error('an in-flight write must say it is saving')
+await settle()
+repaintSeed()
+const confirmedNode = render({})
+if (findByRole(confirmedNode, 'switch').props['aria-checked'] !== 'true') {
+  throw new Error('a confirmed write must flip the switch display without a page reload')
+}
+const confirmedText = JSON.stringify(confirmedNode)
+if (!confirmedText.includes('开')) throw new Error('the closed label must become the open label')
+if (!confirmedText.includes('设置修订号 9')) throw new Error('the panel must show the revision the host confirmed')
+if (confirmedText.includes('宿主没有取到')) throw new Error('a write the host confirmed must not warn about the host')
+
+// A write can be accepted while the settings document still holds the old value. The
+// switch then shows the OLD state and says plainly that the host did not apply it.
+remoteServices.settings = {
+  describe: async () => ({ ok: true, data: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: false }, revision: 12 }] } }),
+  mutate: async () => ({ ok: true, data: {} }),
+}
+stateQueue.push(true, false, '', '', false, '', '', { value: false, revision: 12 }, null)
+const stuckBefore = findByRole(render({}), 'switch')
+if (stuckBefore.props['aria-checked'] !== 'false') {
+  throw new Error('the unconfirmed-write scenario must start closed as well')
+}
+stuckBefore.props.onClick()
+await settle()
+repaintSeed()
+const notAppliedNode = render({})
+if (findByRole(notAppliedNode, 'switch').props['aria-checked'] !== 'false') {
+  throw new Error('when the host still reports the old value the switch must not claim the new one')
+}
+const notAppliedText = JSON.stringify(notAppliedNode)
+if (!notAppliedText.includes('宿主没有取到这次修改')) {
+  throw new Error('the panel must say the host did not pick the change up')
+}
+
+// A rejected write leaves the display at the last value the host confirmed and puts
+// the Host's reason on screen, not only in the component state.
+remoteServices.settings = {
+  describe: async () => ({ ok: true, data: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 21 }] } }),
+  mutate: async () => ({ ok: false, error: { code: 'settings/rejected', message: 'this bundle may not write settings' } }),
+}
+stateQueue.push(true, false, '', '', false, '', '', { value: true, revision: 21 }, null)
+const rejectedBefore = findByRole(render({}), 'switch')
+rejectedBefore.props.onClick()
+await settle()
+await settle()
+repaintSeed()
+const rejectedNode = render({})
+if (findByRole(rejectedNode, 'switch').props['aria-checked'] !== 'true') {
+  throw new Error('a rejected write must leave the display at the last host-confirmed state')
+}
+const rejectedText = JSON.stringify(rejectedNode)
+if (!rejectedText.includes('settings/rejected') || !rejectedText.includes('this bundle may not write settings')) {
+  throw new Error('the host reason for a rejected write must be visible in the panel')
 }
 
 for (const dispose of effectDisposers.reverse()) {
