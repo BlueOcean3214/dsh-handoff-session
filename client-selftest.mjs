@@ -131,6 +131,18 @@ for (const name of REQUIRED_INJECT) {
   }
 }
 
+// Regression guard for the envelope defect that cost a live test round: the
+// RemoteResult success branch is `{ ok: true, value }` - unwrapping `.data`
+// silently yields undefined. Assert the fix on the source text, not just on
+// behaviour: no code path may read `.data` off a remote result, and the
+// unwrap must return `.value`.
+if (/value\.data\b/.test(source)) {
+  throw new Error('unwrapRemote must read the envelope field `value`, never `.data`')
+}
+if (!/return\s+value\.value\b/.test(source)) {
+  throw new Error('unwrapRemote must return the envelope field `value`')
+}
+
 let registration
 const disposed = []
 const ctx = {
@@ -409,9 +421,11 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 // would be true), and a click writes the same row the settings page edits.
 const settingsCalls = []
 const settingsStub = {
-  describe: async () => ({ namespaces: [{ ns: 'session-handoff', value: { autoHandoff: false }, revision: 7 }] }),
+  describe: async () => ({ ok: true, value: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: false }, revision: 7 }] } }),
   mutate: async (ns, patch, revision) => {
     settingsCalls.push({ ns, patch, revision })
+    // A fresh view without a usable boolean: the panel must fall back to describe().
+    return { ok: true, value: {} }
   },
 }
 requireDeclared('remote.settings')
@@ -440,11 +454,12 @@ if (writeOp?.op !== 'set' || (writeOp.path ?? []).join('/') !== 'autoHandoff' ||
 // A stale revision is retried once against a freshly read revision.
 let conflictAttempts = 0
 const conflictStub = {
-  describe: async () => ({ namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 11 }] }),
+  describe: async () => ({ ok: true, value: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 11 }] } }),
   mutate: async (ns, patch, revision) => {
     conflictAttempts += 1
     settingsCalls.push({ ns, patch, revision })
     if (conflictAttempts === 1) throw new Error('settings/conflict: stale revision')
+    return { ok: true, value: {} }
   },
 }
 stateQueue.push(true, false, '', '', false, '', '', { value: true, revision: 7 }, null)
@@ -492,7 +507,7 @@ if (typeof catalogDraft !== 'string' || !catalogDraft.includes('"provider": "loc
 }
 
 // The catalog has to arrive through the declared `remote.models` namespace and in
-// the RemoteResult envelope the Host answers with ({ ok, data } / { ok, error }).
+// the RemoteResult envelope the Host answers with ({ ok, value } / { ok, error }).
 // Both the payload mapping and the refusal reason must reach the panel state.
 let catalogCalls = 0
 remoteServices.models = {
@@ -500,11 +515,15 @@ remoteServices.models = {
     catalogCalls += 1
     return {
       ok: true,
-      data: {
+      value: {
         default: { provider: 'local-0', model: 'qwen3.8' },
         routableProviders: ['local-0'],
-        groups: [{ id: 'local-0', name: 'Local', models: [{ id: 'qwen3.8', name: 'qwen3.8' }] }],
-        failures: [{ provider: 'siliconflow', message: 'registry offline' }],
+        groups: [{
+          id: 'local-0',
+          name: 'Local',
+          models: [{ id: 'qwen3.8', name: 'qwen3.8', reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' } }],
+        }],
+        failures: [{ id: 'siliconflow', name: 'SiliconFlow', message: 'registry offline' }],
       },
     }
   },
@@ -524,6 +543,35 @@ if ((catalogResult.problems ?? []).join(',') !== 'siliconflow') {
   throw new Error(`unreadable providers in the payload must be kept: ${JSON.stringify(catalogResult.problems)}`)
 }
 
+// Envelope regression (the live failure): a payload carrying BOTH the real `value`
+// and a decoy `data` field - the panel must build its rows from `value` only.
+remoteServices.models = {
+  catalog: async () => ({
+    ok: true,
+    value: {
+      default: { provider: 'local-0', model: 'qwen3.8' },
+      routableProviders: ['local-0'],
+      groups: [{ id: 'local-0', name: 'Local', models: [{ id: 'qwen3.8', name: 'qwen3.8' }] }],
+      failures: [],
+    },
+    data: {
+      default: { provider: 'decoy-0', model: 'fake' },
+      routableProviders: ['decoy-0'],
+      groups: [{ id: 'decoy-0', name: 'Decoy', models: [{ id: 'fake', name: 'fake' }] }],
+      failures: [],
+    },
+  }),
+}
+stateWrites.length = 0
+stateQueue.push(true, false, '', '', false, '', '', null, null)
+render({})
+await settle()
+const decoyResult = stateWrites.map((entry) => entry.next).reverse().find((value) => Array.isArray(value?.rows))
+if (decoyResult === undefined) throw new Error('the decoy-scenario catalog must land in the panel state')
+if (decoyResult.rows.length !== 1 || decoyResult.rows[0].provider !== 'local-0' || decoyResult.rows[0].model !== 'qwen3.8') {
+  throw new Error(`rows must come from the envelope's \`value\`, not the decoy \`data\`: ${JSON.stringify(decoyResult.rows)}`)
+}
+
 // A refused catalog quotes the Host's own reason instead of pretending the list is
 // simply empty - that difference is what tells the user to fix a provider key.
 remoteServices.models = {
@@ -539,10 +587,53 @@ if (!refused.error.includes('models/unavailable') || !refused.error.includes('no
   throw new Error(`the refusal code and reason must reach the panel: ${refused.error}`)
 }
 
+// A conflict whose RETRY returns a fresh namespace view carrying the requested
+// value is confirmed from that view - the strongest signal - without any further
+// describe() round. Count describes around the click to prove the short-circuit.
+const conflictViewStub = {
+  describeCalls: 0,
+  writes: 0,
+}
+conflictViewStub.describe = async () => {
+  conflictViewStub.describeCalls += 1
+  return { ok: true, value: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: false }, revision: 30 }] } }
+}
+conflictViewStub.mutate = async (ns, patch, revision) => {
+  conflictViewStub.writes += 1
+  if (conflictViewStub.writes === 1) {
+    return { ok: false, error: { code: 'settings/conflict', message: 'settings namespace changed since it was read', details: { ns, expected: revision, actual: 30 } } }
+  }
+  return { ok: true, value: { ns: 'session-handoff', value: { autoHandoff: true }, revision: 31 } }
+}
+remoteServices.settings = conflictViewStub
+stateWrites.length = 0
+stateQueue.push(true, false, '', '', false, '', '', { value: false, revision: 30 }, null)
+const conflictViewSwitch = findByRole(render({}), 'switch')
+await settle()
+const describesBefore = conflictViewStub.describeCalls
+conflictViewSwitch.props.onClick()
+await settle()
+await settle()
+const describesAfter = conflictViewStub.describeCalls
+// Exactly one describe may follow the click: the conflict retry's own revision
+// re-read inside saveAutoHandoff. The CONFIRMATION must come from the write's
+// returned view (it carries revision 31, which no describe ever answered).
+if (describesAfter - describesBefore !== 1) {
+  throw new Error(`only the conflict retry may re-read; confirmation must come from the write's own view (describes: ${describesAfter - describesBefore})`)
+}
+const confirmedFromView = stateWrites
+  .map((entry) => entry.next)
+  .reverse()
+  .find((value) => value?.value === true && value?.revision === 31)
+if (confirmedFromView === undefined) throw new Error('the fresh namespace view from the write must confirm the switch')
+if (confirmedFromView.unconfirmed !== undefined || confirmedFromView.error !== undefined) {
+  throw new Error('a write confirmed by its own returned view must not be marked unconfirmed')
+}
+
 // A rejected settings write is surfaced with its code and reason; the switch must
 // not look like it worked.
 remoteServices.settings = {
-  describe: async () => ({ ok: true, data: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 21 }] } }),
+  describe: async () => ({ ok: true, value: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 21 }] } }),
   mutate: async () => ({ ok: false, error: { code: 'settings/rejected', message: 'this bundle may not write settings' } }),
 }
 stateQueue.push(true, false, '', '', false, '', '', { value: true, revision: 21 }, null)
@@ -565,8 +656,11 @@ if (!rejected.error.includes('settings/rejected') || !rejected.error.includes('t
 // scripted slots, hand the rest back to whatever the component committed itself.
 const repaintSeed = () => stateQueue.push(true, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY, SLOT_EMPTY)
 remoteServices.settings = {
-  describe: async () => ({ ok: true, data: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 9 }] } }),
-  mutate: async (ns, patch, revision) => { settingsCalls.push({ ns, patch, revision }) },
+  describe: async () => ({ ok: true, value: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 9 }] } }),
+  mutate: async (ns, patch, revision) => {
+    settingsCalls.push({ ns, patch, revision })
+    return { ok: true, value: {} }
+  },
 }
 stateQueue.push(true, false, '', '', false, '', '', { value: false, revision: 7 }, null)
 const beforeClick = findByRole(render({}), 'switch')
@@ -596,8 +690,8 @@ if (confirmedText.includes('宿主没有取到')) throw new Error('a write the h
 // A write can be accepted while the settings document still holds the old value. The
 // switch then shows the OLD state and says plainly that the host did not apply it.
 remoteServices.settings = {
-  describe: async () => ({ ok: true, data: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: false }, revision: 12 }] } }),
-  mutate: async () => ({ ok: true, data: {} }),
+  describe: async () => ({ ok: true, value: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: false }, revision: 12 }] } }),
+  mutate: async () => ({ ok: true, value: {} }),
 }
 stateQueue.push(true, false, '', '', false, '', '', { value: false, revision: 12 }, null)
 const stuckBefore = findByRole(render({}), 'switch')
@@ -619,7 +713,7 @@ if (!notAppliedText.includes('宿主没有取到这次修改')) {
 // A rejected write leaves the display at the last value the host confirmed and puts
 // the Host's reason on screen, not only in the component state.
 remoteServices.settings = {
-  describe: async () => ({ ok: true, data: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 21 }] } }),
+  describe: async () => ({ ok: true, value: { namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 21 }] } }),
   mutate: async () => ({ ok: false, error: { code: 'settings/rejected', message: 'this bundle may not write settings' } }),
 }
 stateQueue.push(true, false, '', '', false, '', '', { value: true, revision: 21 }, null)

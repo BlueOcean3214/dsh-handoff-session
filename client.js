@@ -51,20 +51,25 @@ window.__ModuleLoader__.load({
     const SETTINGS_NS = 'session-handoff'
 
     // Calls made through `ctx.remote.*` answer with a RemoteResult:
-    // `{ ok: true, data }` or `{ ok: false, error: { code, message } }`. The
-    // host-side lane and older builds return the payload directly, so a value
-    // without an `ok` flag passes through untouched.
+    // `{ ok: true, value }` or `{ ok: false, error: { code, message } }`
+    // (dsh-typert-protocol: every generated Remote method resolves to this).
+    // The host-side lane and older builds return the payload directly, so a
+    // value without an `ok` flag passes through untouched.
     function unwrapRemote(value) {
       if (value === null || typeof value !== 'object' || !('ok' in value)) return value
       if (value.ok === false) {
         const failure = value.error
-        const code = typeof failure?.code === 'string' ? `${failure.code}: ` : ''
+        const code = typeof failure?.code === 'string' ? failure.code : ''
         const reason = typeof failure === 'string'
           ? failure
           : String(failure?.message ?? failure ?? 'the host refused the call')
-        throw new Error(`${code}${reason}`)
+        const error = new Error(code !== '' ? `${code}: ${reason}` : reason)
+        // RemoteFailure is discriminated by its stable `code`, so keep it on the
+        // thrown error instead of burying it inside the message text.
+        if (code !== '') error.code = code
+        throw error
       }
-      return value.data
+      return value.value
     }
 
     /** Unwrap a `describe()` answer: a bare array, or `{ namespaces: [...] }`. */
@@ -74,7 +79,8 @@ window.__ModuleLoader__.load({
     }
 
     function isConflict(error) {
-      return /settings\/conflict/i.test(String(error?.message ?? error))
+      return error?.code === 'settings/conflict'
+        || /settings\/conflict/i.test(String(error?.message ?? error))
     }
 
     /**
@@ -82,25 +88,25 @@ window.__ModuleLoader__.load({
      * same row the settings UI edits. `mutate` is the precise lane; `update` is the
      * older merge lane. A stale revision (someone else saved first) is retried once
      * against a freshly read revision - anything else is left for the caller to show.
+     * Resolves with the fresh namespace view the write itself returned (the host
+     * hands it back on success); it may be undefined on the pass-through lane.
      */
     async function saveAutoHandoff(settings, value, revision) {
       const write = async (expected) => {
         if (typeof settings.mutate === 'function') {
-          unwrapRemote(await settings.mutate(SETTINGS_NS, [{ op: 'set', path: ['autoHandoff'], value }], expected))
-          return
+          return unwrapRemote(await settings.mutate(SETTINGS_NS, [{ op: 'set', path: ['autoHandoff'], value }], expected))
         }
         if (typeof settings.update === 'function') {
-          unwrapRemote(await settings.update(SETTINGS_NS, { autoHandoff: value }, expected))
-          return
+          return unwrapRemote(await settings.update(SETTINGS_NS, { autoHandoff: value }, expected))
         }
         throw new Error('this DSH build exposes no settings write API')
       }
       try {
-        await write(revision)
+        return await write(revision)
       } catch (error) {
         if (!isConflict(error) || typeof settings.describe !== 'function') throw error
         const row = settingsRow(unwrapRemote(await settings.describe()))
-        await write(typeof row?.revision === 'number' ? row.revision : undefined)
+        return await write(typeof row?.revision === 'number' ? row.revision : undefined)
       }
     }
 
@@ -685,7 +691,23 @@ window.__ModuleLoader__.load({
         // what the host actually holds.
         setAutoState((prev) => ({ ...(prev ?? {}), pending: next, busy: true, error: undefined, unconfirmed: undefined }))
         saveAutoHandoff(settings, next, autoState?.revision)
-          .then(() => readAutoState(next))
+          .then((written) => {
+            // Strongest signal first: the fresh namespace view the write itself
+            // returned. If the host's own answer already carries the requested
+            // value, it is confirmed - no second describe() round needed.
+            if (typeof written?.value?.autoHandoff === 'boolean') {
+              setAutoState({
+                value: written.value.autoHandoff,
+                revision: typeof written.revision === 'number' ? written.revision : undefined,
+                error: undefined,
+                busy: false,
+                pending: undefined,
+                unconfirmed: written.value.autoHandoff === next ? undefined : 'old',
+              })
+              return undefined
+            }
+            return readAutoState(next)
+          })
           .catch((error) => {
             // Rejected: drop the optimistic value so the display returns to the last
             // state the host confirmed, and show the host's reason.
