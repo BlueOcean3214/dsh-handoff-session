@@ -143,6 +143,19 @@ if (!/return\s+value\.value\b/.test(source)) {
   throw new Error('unwrapRemote must return the envelope field `value`')
 }
 
+// The settings revision is internal bookkeeping (expected-revision on writes);
+// it must never return to the visible panel text.
+if (/autoRevision/.test(source)) {
+  throw new Error('client.js must not keep an autoRevision display string; the revision number is internal')
+}
+// A missing settings row (autoNoRow) must stay worded apart from an unconfirmed
+// write: the row-missing strings may not talk about writes at all.
+const noRowLiteral = /autoNoRow:\s*'([^']*)'/.exec(source)
+if (noRowLiteral === null) throw new Error('client.js lost its autoNoRow wording')
+if (/写入|write/.test(noRowLiteral[1])) {
+  throw new Error('the no-settings-row wording must not mention writes (the case (a) / case (b) split)')
+}
+
 let registration
 const disposed = []
 const ctx = {
@@ -684,7 +697,8 @@ if (findByRole(confirmedNode, 'switch').props['aria-checked'] !== 'true') {
 }
 const confirmedText = JSON.stringify(confirmedNode)
 if (!confirmedText.includes('开')) throw new Error('the closed label must become the open label')
-if (!confirmedText.includes('设置修订号 9')) throw new Error('the panel must show the revision the host confirmed')
+if (!confirmedText.includes('当前值读自 DSH 设置')) throw new Error('the confirmed note must say the value was read from the DSH settings')
+if (/修订|revision/i.test(confirmedText)) throw new Error('the visible note must not show the settings revision number')
 if (confirmedText.includes('宿主没有取到')) throw new Error('a write the host confirmed must not warn about the host')
 
 // A write can be accepted while the settings document still holds the old value. The
@@ -708,6 +722,51 @@ if (findByRole(notAppliedNode, 'switch').props['aria-checked'] !== 'false') {
 const notAppliedText = JSON.stringify(notAppliedNode)
 if (!notAppliedText.includes('宿主没有取到这次修改')) {
   throw new Error('the panel must say the host did not pick the change up')
+}
+
+// The honest split: when the settings document has NO row for our namespace at
+// all (a host half loaded without a volatile declaration), the panel says the
+// plugin has no settings entry - on load AND after an accepted-but-rowless
+// write. It must never claim 「写入被接受」 here.
+remoteServices.settings = {
+  describe: async () => ({ ok: true, value: { namespaces: [] } }),
+  mutate: async (ns, patch, revision) => {
+    settingsCalls.push({ ns, patch, revision })
+    return { ok: true, value: {} }
+  },
+}
+// (i) no row, NO write: the mount-time read alone must land on the honest case.
+const writesBeforeNoRow = settingsCalls.length
+stateQueue.push(true, false, '', '', false, '', '', null, null)
+render({})
+await settle()
+repaintSeed()
+const noRowNode = render({})
+const noRowText = JSON.stringify(noRowNode)
+if (!noRowText.includes('DSH 里还没有这个插件的设置项')) {
+  throw new Error('a missing settings row must be reported as the plugin having no settings entry')
+}
+if (noRowText.includes('写入被接受')) {
+  throw new Error('a missing settings row must never be described as an accepted write')
+}
+if (settingsCalls.length !== writesBeforeNoRow) {
+  throw new Error('opening the panel must not write anything')
+}
+// (ii) the write is accepted but the row never appears: still the missing-entry
+// case, never the 「写入被接受了」 wording; the write path itself stays intact.
+findByRole(noRowNode, 'switch').props.onClick()
+await settle()
+await settle()
+repaintSeed()
+const noRowAfterWriteText = JSON.stringify(render({}))
+if (!noRowAfterWriteText.includes('DSH 里还没有这个插件的设置项')) {
+  throw new Error('an accepted write into a namespace without a row must report the missing settings entry')
+}
+if (noRowAfterWriteText.includes('写入被接受')) {
+  throw new Error('the panel must not claim an accepted write when no settings row exists')
+}
+if (settingsCalls[settingsCalls.length - 1].ns !== 'session-handoff') {
+  throw new Error('the write path must still target the plugin namespace')
 }
 
 // A rejected write leaves the display at the last value the host confirmed and puts

@@ -195,9 +195,10 @@ window.__ModuleLoader__.load({
         autoSaving: '保存中…',
         autoFailed: '保存失败：{reason}',
         autoNoService: '这个 DSH 版本没有向插件开放设置读写，只能改配置文件。',
-        autoNoRow: 'DSH 设置里还没有这个插件的配置项，请先改配置文件。',
-        autoRevision: '（设置修订号 {rev}）',
+        autoNoRow: 'DSH 里还没有这个插件的设置项：这个插件的宿主半没有向 DSH 登记可即时生效的设置，面板暂时读不到当前值。',
         autoUnconfirmed: '写入被接受了，但 DSH 设置读回的还是旧值：宿主没有取到这次修改，开关按宿主确认的值显示。',
+        // For "describe threw after an accepted write" only - never for a missing
+        // settings row (that is autoNoRow): without a row nothing was written.
         autoUnreadable: '写入被接受了，但读不回 DSH 设置当前的值，无法确认宿主是否已经生效。',
         modelFromCatalog: '清单来自 DSH 当前可用的模型。',
         modelFromFallback: '读不到模型清单，这里只能列内置的备用模型。',
@@ -268,8 +269,9 @@ window.__ModuleLoader__.load({
         autoSaving: 'Saving…',
         autoFailed: 'Save failed: {reason}',
         autoNoService: 'This DSH build does not let plugins write settings; edit the config file instead.',
-        autoNoRow: 'The DSH settings do not carry this plugin yet; edit the config file instead.',
-        autoRevision: ' (settings revision {rev})',
+        autoNoRow: 'DSH has no settings entry for this plugin yet: its host half registered nothing that takes effect live, so the panel cannot read the current value.',
+        // Paired with zh autoNoRow; autoUnreadable is only for "describe threw
+        // after an accepted write" - never for a missing settings row.
         autoUnconfirmed: 'The write was accepted, but the DSH settings still report the old value: the host did not pick up this change, so the switch shows what the host confirms.',
         autoUnreadable: 'The write was accepted, but the current value could not be read back from the DSH settings, so it is unknown whether the host applied it.',
         modelFromCatalog: 'Listed from the models DSH can use right now.',
@@ -583,9 +585,9 @@ window.__ModuleLoader__.load({
         ? autoPending
         : autoFromSettings ? autoState.value : view?.autoHandoff !== false
       const autoError = autoState?.error === undefined || autoState.error === null ? '' : String(autoState.error)
-      const autoUnconfirmed = autoState?.unconfirmed === 'old' || autoState?.unconfirmed === 'unknown'
-      const autoRevision = typeof autoState?.revision === 'number' ? t('autoRevision').replace('{rev}', String(autoState.revision)) : ''
-      let autoNote = autoBusy
+      // The note is deliberately revision-free: the number means nothing to the
+      // user; the revision stays purely internal (expected-revision on writes).
+      const autoNote = autoBusy
         ? t('autoSaving')
         : autoError !== ''
           ? autoError
@@ -598,9 +600,6 @@ window.__ModuleLoader__.load({
                 : view?.autoHandoffSource === 'volatile'
                   ? t('autoFromVolatile')
                   : t('autoFromConfig')
-      if (autoRevision !== '' && !autoBusy && autoError === '' && (autoFromSettings || autoUnconfirmed)) {
-        autoNote += autoRevision
-      }
 
       const readAutoState = React.useCallback(async (expected) => {
         const settings = getSettings?.()
@@ -614,12 +613,9 @@ window.__ModuleLoader__.load({
           // still passes through unwrapRemote untouched.
           const value = typeof row?.value?.autoHandoff === 'boolean' ? row.value.autoHandoff : null
           const revision = typeof row?.revision === 'number' ? row.revision : undefined
-          if (value === null && expected !== undefined) {
-            // The write came back without an error but the settings document will
-            // not say what it holds now: report it as unconfirmed, do not claim it.
-            setAutoState({ value: null, revision, error: undefined, busy: false, pending: undefined, unconfirmed: 'unknown' })
-            return
-          }
+          // No row at all (before or after a write) is case (a): nothing was
+          // written into nothing - say the plugin has no settings entry, never
+          // claim a write. Only a WRONG boolean after a write is case (b) 'old'.
           setAutoState({
             value,
             revision,
