@@ -17,7 +17,8 @@
 
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { basename, isAbsolute, join } from 'node:path'
+import { createRequire } from 'node:module'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
@@ -32,6 +33,17 @@ const DEFAULTS = Object.freeze({
   contextWatch: 0.4,
   contextSoft: 0.6,
   contextUrgent: 0.85,
+  // Automatic handoff is on by default. Set autoHandoff: false to keep the
+  // pressure hint visible while only the manual button starts a handoff. The
+  // handoff panel can flip this key at runtime through the DSH settings service,
+  // so what the model is told comes from the value read back at prompt-assembly
+  // time (see `createAutoState`), not from this activation snapshot.
+  autoHandoff: true,
+  // Optional allow-list of { provider, model } rows. It no longer decides whether
+  // the panel shows a model picker — the picker follows the DSH model catalog. A
+  // non-empty list narrows the catalog to the rows the operator trusts, and it is
+  // also what the plugin falls back to when the catalog cannot be read.
+  handoffModels: Object.freeze([]),
   handoffDir: '.dsh/handoffs',
   language: 'zh',
   // Empty = use the localized built-in wording in the Client half. A non-empty
@@ -49,6 +61,101 @@ const DEFAULTS = Object.freeze({
   subagentMaxItems: 8,
   subagentChars: 900,
 })
+
+/**
+ * Config schema of the Loader row this plugin installs.
+ *
+ * Two facts drive it. The DSH settings service only publishes a plugin whose
+ * Loader row has a config schema, and its editable form keeps only the fields
+ * flagged `volatile`. And a volatile-only change is committed into the RUNNING
+ * plugin's config ref without remounting it, while any non-volatile change goes
+ * through the normal reload lifecycle. So `autoHandoff` — the one key the user is
+ * meant to flip while DSH runs — is the volatile field: the panel writes it, the
+ * Loader updates the live ref, and every prompt assembly reads it back with
+ * `.get()`. Every other key keeps the snapshot semantics it always had, so the
+ * values normalized once at activation stay authoritative for those.
+ *
+ * The schema library is loaded defensively on purpose: a bare checkout of this
+ * repository has no node_modules, and a hard top-level import would break
+ * `node selftest.mjs`. When the library cannot be loaded the plugin keeps the
+ * hand-rolled DEFAULTS path it used before this schema existed.
+ */
+export const Config = buildConfigSchema()
+
+/** A schema this build cannot express must not take the whole plugin down with it. */
+
+/** Resolve `@deepseek-ai/schemastery` without making it a hard dependency. */
+function loadSchemastery() {
+  try {
+    const loaded = createRequire(import.meta.url)('@deepseek-ai/schemastery')
+    for (const candidate of [loaded, loaded?.default, loaded?.z]) {
+      // schemastery exports a callable namespace (`z()` plus `z.object` and friends),
+      // so the export is a function, not a plain object.
+      if (candidate != null && (typeof candidate === 'object' || typeof candidate === 'function') && typeof candidate.object === 'function') {
+        return candidate
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function buildConfigSchema() {
+  const z = loadSchemastery()
+  if (z === null) return undefined
+  try {
+    return defineConfig(z)
+  } catch (error) {
+    process.emitWarning(`session-handoff: the config schema could not be built (${String(error)}); the settings row stays unavailable.`)
+    return undefined
+  }
+}
+
+function defineConfig(z) {
+  // `.volatile()` is missing in some schemastery releases; `.extra('volatile')`
+  // is the flag the settings form actually reads, and it exists on both.
+  const live = (field) =>
+    typeof field.extra === 'function' ? field.extra('volatile', true) : typeof field.volatile === 'function' ? field.volatile() : field
+  const number = (key, help) => z.number().default(DEFAULTS[key]).description(help)
+  const flag = (key, help) => z.boolean().default(DEFAULTS[key]).description(help)
+  return z.object({
+    turnsWatch: number('turnsWatch', '轮数到这个值开始提示压力（watch）。'),
+    turnsSoft: number('turnsSoft', '轮数软阈值（recommended）。'),
+    turnsUrgent: number('turnsUrgent', '轮数硬阈值（urgent）。'),
+    stepsWatch: number('stepsWatch', '工具步数到这个值开始提示压力。'),
+    stepsSoft: number('stepsSoft', '工具步数软阈值。'),
+    stepsUrgent: number('stepsUrgent', '工具步数硬阈值。'),
+    contextWatch: number('contextWatch', '上下文占用比例到这个值开始提示压力（0–1）。'),
+    contextSoft: number('contextSoft', '上下文占用比例软阈值（0–1）。'),
+    contextUrgent: number('contextUrgent', '上下文占用比例硬阈值（0–1）。'),
+    autoHandoff: live(
+      flag(
+        'autoHandoff',
+        '是否允许模型自己发起交接。关掉后压力提示照常显示，但只有用户点「会话交接」按钮才会交接。这一项改完立即生效，不需要重载插件。',
+      ),
+    ),
+    handoffModels: z
+      // schemastery has no `.optional()`, so the optional label stays out of the
+      // schema; normalizeHandoffModels keeps only provider/model anyway.
+      .array(z.object({ provider: z.string(), model: z.string() }))
+      .default([...DEFAULTS.handoffModels])
+      .description('允许为下一个会话挑选的模型清单，每行 { provider, model }。留空 = 面板列出 DSH 模型目录里的全部模型；填写后只列这些。'),
+    handoffDir: z.string().default(DEFAULTS.handoffDir).description('交接文档的存放目录；相对路径按会话工作目录展开。'),
+    language: z.string().default(DEFAULTS.language).description('交接文档与续接提示的语言：zh 或 en。'),
+    handoffPrompt: z.string().default(DEFAULTS.handoffPrompt).description('「立即交接」按钮写进输入框的指令；留空用内置文案。'),
+    concludeTurn: flag('concludeTurn', '交接后是否自动结束旧会话的这一轮。'),
+    autoOpenNewSession: flag('autoOpenNewSession', '是否自动创建并接手新会话；关掉后只写交接文档。'),
+    transcript: flag('transcript', '是否在交接文档里附上最近对话的转录旁路。'),
+    transcriptMaxChars: number('transcriptMaxChars', '转录旁路的字数上限。'),
+    transcriptReasoning: flag('transcriptReasoning', '转录是否包含模型的思考内容。'),
+    transcriptToolOutput: flag('transcriptToolOutput', '转录是否包含工具输出。'),
+    subagents: z.string().default(DEFAULTS.subagents).description('子智能体处理方式：off / keep / interrupt。'),
+    subagentTakeover: flag('subagentTakeover', '是否把未完成的任务交给新会话的子智能体。'),
+    subagentMaxItems: number('subagentMaxItems', '交接文档里最多列几条子智能体记录。'),
+    subagentChars: number('subagentChars', '每条子智能体记录的字数上限。'),
+  })
+}
 
 const SUBAGENT_MODES = new Set(['off', 'keep', 'interrupt'])
 
@@ -149,7 +256,347 @@ function clamp(value, minimum, maximum) {
   return Math.min(maximum, Math.max(minimum, value))
 }
 
+/**
+ * Normalize the `handoffModels` roster: keep only rows with a non-empty string
+ * provider and model, trim them, and drop repeated provider/model pairs. Anything
+ * else in the configured array (strings, nulls, partial rows) is discarded rather
+ * than half-accepted, because a half-row cannot be selected and would show up in
+ * the panel as a dead option.
+ */
+function normalizeHandoffModels(raw) {
+  if (!Array.isArray(raw)) return []
+  const seen = new Set()
+  const models = []
+  for (const row of raw) {
+    if (row === null || typeof row !== 'object') continue
+    const provider = typeof row.provider === 'string' ? row.provider.trim() : ''
+    const model = typeof row.model === 'string' ? row.model.trim() : ''
+    if (provider === '' || model === '') continue
+    const key = `${provider}/${model}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    models.push({ provider, model })
+  }
+  return models
+}
+
+/**
+ * The `model` tool parameter, built from the configured roster so the model face
+ * of the tool only ever names pairs this profile can actually select.
+ */
+function handoffModelParameter(models) {
+  const pairs = models.map((row) => `${row.provider}/${row.model}`)
+  return {
+    type: 'object',
+    description: `Model for the fresh Session, chosen by the user in the handoff panel. Must be one of: ${pairs.join(', ')}. Omit to inherit the current default model.`,
+    properties: {
+      provider: { type: 'string', description: `Provider id; one of: ${[...new Set(models.map((row) => row.provider))].join(', ')}.` },
+      model: { type: 'string', description: `Model id; one of: ${pairs.join(', ')} (pair it with its own provider).` },
+    },
+    required: ['provider', 'model'],
+    additionalProperties: false,
+  }
+}
+
+/**
+ * The profile entry id this plugin's config lives under in the DSH settings
+ * service. The settings service keys on the profile ENTRY id (`- id:
+ * session-handoff` inside cordis.patch.yml), not on the npm package name and not
+ * on the loader-decorated `include:…` id.
+ */
+const SETTINGS_NS = 'session-handoff'
+
+/** Minimum gap between two live reads of the `autoHandoff` setting. */
+const AUTO_REFRESH_MS = 1500
+
+/** Minimum gap between two model-catalog reads. */
+const ROSTER_REFRESH_MS = 15000
+
+/**
+ * Last-resort roster for a build whose model catalog could not be read at all.
+ * `deepseek/deepseek-chat` is the pair DSH's own examples use, so it is the one
+ * with a fair chance of existing on an unknown profile; declared `handoffModels`
+ * rows always win over it. The panel labels where the rows came from so a
+ * fallback list is never presented as a live catalog.
+ */
+const FALLBACK_MODELS = Object.freeze([{ provider: 'deepseek', model: 'deepseek-chat' }])
+
+/** Deduplicate { provider, model } rows and give every row a display label. */
+function dedupeRoster(rows) {
+  const seen = new Set()
+  const roster = []
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (row === null || typeof row !== 'object') continue
+    const provider = typeof row.provider === 'string' ? row.provider.trim() : ''
+    const model = typeof row.model === 'string' ? row.model.trim() : ''
+    if (provider === '' || model === '') continue
+    const key = `${provider}/${model}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const label = typeof row.label === 'string' && row.label.trim() !== '' ? row.label.trim() : `${provider}/${model}`
+    roster.push({ provider, model, label })
+  }
+  return roster
+}
+
+/**
+ * Turn a DSH `ModelCatalog` (`{ groups: [{ id, name, models: [{ id, name }] }],
+ * failures }`) into roster rows. `group.id` is the provider id and `model.id` is
+ * the model id — the same pair shape `sessionController.selectModel` takes.
+ */
+function rosterFromCatalog(catalog) {
+  const rows = []
+  for (const group of Array.isArray(catalog?.groups) ? catalog.groups : []) {
+    const provider = typeof group?.id === 'string' ? group.id.trim() : ''
+    if (provider === '') continue
+    const groupName = typeof group?.name === 'string' && group.name.trim() !== '' ? group.name.trim() : provider
+    for (const entry of Array.isArray(group?.models) ? group.models : []) {
+      const model = typeof entry?.id === 'string' ? entry.id.trim() : ''
+      if (model === '') continue
+      const modelName = typeof entry?.name === 'string' && entry.name.trim() !== '' ? entry.name.trim() : model
+      rows.push({ provider, model, label: `${groupName} · ${modelName}` })
+    }
+  }
+  return dedupeRoster(rows)
+}
+
+/** Keep the provider/message pairs worth showing in the panel. */
+function catalogFailures(catalog) {
+  return (Array.isArray(catalog?.failures) ? catalog.failures : [])
+    .map((row) => ({
+      provider: String(row?.id ?? row?.provider ?? 'unknown'),
+      message: String(row?.message ?? 'unavailable'),
+    }))
+    .slice(0, 6)
+}
+
+/**
+ * The `model` tool parameter when the roster comes from the live catalog. It can
+ * no longer enumerate the pairs (the catalog is unknown at activation), so it
+ * names the contract instead: pass back exactly what the panel offered, and the
+ * call site validates it against the roster read at that moment.
+ */
+function liveModelParameter() {
+  return {
+    type: 'object',
+    description: 'Model for the fresh Session, chosen by the user in the handoff panel. Pass back the exact provider/model pair the panel offered (a handoff request from the panel names it as “provider/model”). Omit to inherit the current default model.',
+    properties: {
+      provider: { type: 'string', description: 'Provider id exactly as offered by the handoff panel.' },
+      model: { type: 'string', description: 'Model id exactly as offered by the handoff panel.' },
+    },
+    required: ['provider', 'model'],
+    additionalProperties: false,
+  }
+}
+
+/**
+ * The projection and the tool need a synchronous roster while the catalog is only
+ * reachable through an async call, so the rows are cached here and refreshed
+ * under a throttle. `source` ('pending' | 'catalog' | 'config' | 'fallback')
+ * tells the panel how much to trust the list; `failures` carries providers the
+ * Host could not read.
+ */
+function createRosterState(config) {
+  return {
+    models: dedupeRoster(config.handoffModels),
+    source: config.handoffModels.length > 0 ? 'config' : 'pending',
+    failures: [],
+    refreshedAt: 0,
+    inflight: null,
+  }
+}
+
+/**
+ * Refresh the cached roster from `modelController.catalog()`. A declared
+ * `handoffModels` list narrows the catalog to rows the operator trusts; when the
+ * catalog cannot be read (no service, throwing call, or an empty result) the
+ * declared rows win, then FALLBACK_MODELS, and the reason is recorded so the
+ * panel always has something to show and can say where it came from.
+ */
+async function refreshRoster(ctx, config, roster, now = () => Date.now()) {
+  if (roster.inflight !== null) return await roster.inflight
+  const task = (async () => {
+    const declared = dedupeRoster(config.handoffModels)
+    const fallback = () => {
+      roster.models = declared.length > 0 ? declared : dedupeRoster(FALLBACK_MODELS)
+      roster.source = declared.length > 0 ? 'config' : 'fallback'
+    }
+    const modelController = serviceOf(ctx, 'modelController')
+    if (modelController === undefined || typeof modelController.catalog !== 'function') {
+      fallback()
+      roster.failures = [{ provider: 'modelController', message: 'this DSH build exposes no model catalog' }]
+      roster.refreshedAt = now()
+      return
+    }
+    try {
+      const catalog = await modelController.catalog()
+      const live = rosterFromCatalog(catalog)
+      const chosen = declared.length > 0
+        ? live.filter((row) => declared.some((want) => want.provider === row.provider && want.model === row.model))
+        : live
+      if (chosen.length > 0) {
+        roster.models = chosen
+        roster.source = 'catalog'
+        roster.failures = catalogFailures(catalog)
+      } else {
+        fallback()
+        roster.failures = catalogFailures(catalog).concat([{ provider: 'modelController', message: 'the model catalog returned no usable pair' }])
+      }
+    } catch (error) {
+      fallback()
+      roster.failures = [{ provider: 'modelController', message: String(error) }]
+    }
+    roster.refreshedAt = now()
+  })()
+  roster.inflight = task
+  try {
+    await task
+  } finally {
+    roster.inflight = null
+  }
+}
+
+/** Kick a throttled catalog refresh when the cached roster may be stale. */
+function ensureRoster(ctx, config, roster, now = () => Date.now()) {
+  if (roster.inflight !== null) return
+  if (now() - roster.refreshedAt < ROSTER_REFRESH_MS) return
+  const task = refreshRoster(ctx, config, roster, now)
+  void Promise.resolve(task).catch((error) => {
+    // refreshRoster records its own failures; a rejection here is a bug guard only.
+    ctx.logger?.warn?.(`session-handoff: the model roster refresh failed (${String(error)})`)
+  })
+}
+
+/**
+ * Live mirror of the `autoHandoff` setting. The settings service is what the
+ * panel's switch reads and writes, so the plugin follows that value; the
+ * activation snapshot is only the fallback while no live value is available.
+ */
+function createAutoState(config) {
+  return {
+    value: config.autoHandoff,
+    source: 'config',
+    // The live config ref when `autoHandoff` is declared volatile; reading it is
+    // synchronous and always current, so it outranks the settings-service mirror.
+    ref: config.autoHandoffRef ?? null,
+    revision: undefined,
+    error: undefined,
+    refreshedAt: 0,
+    inflight: null,
+  }
+}
+
+/**
+ * The `autoHandoff` value the plugin acts on right now: the live config ref when
+ * the Host gave us one, else the settings-service mirror, else the activation
+ * snapshot. Called at prompt-assembly time, never cached across a call.
+ */
+function effectiveAutoHandoff(runtime, config) {
+  const ref = runtime?.auto?.ref
+  if (ref !== null && ref !== undefined && typeof ref.get === 'function') {
+    try {
+      const value = ref.get()
+      if (typeof value === 'boolean') {
+        runtime.auto.value = value
+        runtime.auto.source = 'volatile'
+        return value
+      }
+    } catch {
+      // A ref that throws is treated as absent; the mirror below still answers.
+    }
+  }
+  return runtime?.auto?.value ?? config.autoHandoff
+}
+
+/**
+ * Unwrap a describe() result. The Host `settings` service answers with a bare
+ * array of descriptors; the generated client namespace wraps the same rows in
+ * `{ namespaces: [...] }`. Accept both so one helper serves both halves.
+ */
+function settingsRow(listed, ns = SETTINGS_NS) {
+  const rows = Array.isArray(listed) ? listed : Array.isArray(listed?.namespaces) ? listed.namespaces : []
+  return rows.find((row) => row !== null && typeof row === 'object' && row.ns === ns)
+}
+
+/**
+ * Read the live `autoHandoff` value (and its revision, which a later write must
+ * echo) from the settings service. A profile row that does not carry the key
+ * yet — an older config file, or a build that does not publish plugin rows —
+ * leaves the activation value in place and records why, instead of silently
+ * pretending the switch is live.
+ */
+async function refreshAutoHandoff(ctx, auto, now = () => Date.now()) {
+  if (auto.inflight !== null) return await auto.inflight
+  const task = (async () => {
+    const settings = serviceOf(ctx, 'settings')
+    if (settings === undefined || typeof settings.describe !== 'function') {
+      auto.source = 'config'
+      auto.error = 'this DSH build exposes no settings service'
+      auto.refreshedAt = now()
+      return
+    }
+    try {
+      const row = settingsRow(await settings.describe())
+      const value = row?.value?.autoHandoff
+      if (typeof value === 'boolean') {
+        auto.value = value
+        auto.source = 'settings'
+        auto.revision = typeof row.revision === 'number' ? row.revision : undefined
+        auto.error = undefined
+      } else {
+        auto.source = 'config'
+        auto.error = row === undefined
+          ? `the settings service has no "${SETTINGS_NS}" row yet`
+          : 'the settings row has no autoHandoff value yet'
+      }
+    } catch (error) {
+      auto.source = 'config'
+      auto.error = String(error)
+    }
+    auto.refreshedAt = now()
+  })()
+  auto.inflight = task
+  try {
+    await task
+  } finally {
+    auto.inflight = null
+  }
+}
+
+/** Kick a throttled live read of the `autoHandoff` setting. */
+function ensureAutoHandoff(ctx, auto, now = () => Date.now()) {
+  if (auto.inflight !== null) return
+  // With a live config ref the Host already tells us the truth on every read;
+  // polling the settings service would only duplicate it.
+  if (auto.ref !== null && auto.ref !== undefined) {
+    auto.source = 'volatile'
+    auto.error = undefined
+    return
+  }
+  if (now() - auto.refreshedAt < AUTO_REFRESH_MS) return
+  void Promise.resolve(refreshAutoHandoff(ctx, auto, now)).catch((error) => {
+    ctx.logger?.warn?.(`session-handoff: the autoHandoff refresh failed (${String(error)})`)
+  })
+}
+
 /** Normalize the bundle config once; patch rows may be partial or absent. */
+/**
+ * Read a config value that may have arrived as a live (volatile) ref instead of a
+ * plain value. Tolerates plain values so the same path serves older builds and
+ * the selftest, which calls `apply()` with a plain object.
+ */
+function readRef(raw) {
+  if (typeof raw === 'boolean' || typeof raw === 'number' || typeof raw === 'string') return raw
+  if (raw !== null && typeof raw === 'object' && typeof raw.get === 'function') {
+    try {
+      return raw.get()
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
 function normalizeConfig(raw) {
   const input = raw !== null && typeof raw === 'object' ? raw : {}
   const turnsWatch = Math.max(0, finite(input.turnsWatch, DEFAULTS.turnsWatch))
@@ -161,6 +608,16 @@ function normalizeConfig(raw) {
   const contextWatch = clamp(finite(input.contextWatch, DEFAULTS.contextWatch), 0, 1)
   const contextSoft = clamp(Math.max(contextWatch, finite(input.contextSoft, DEFAULTS.contextSoft)), 0, 1)
   const contextUrgent = clamp(Math.max(contextSoft, finite(input.contextUrgent, DEFAULTS.contextUrgent)), 0, 1)
+  // Only an explicit false turns automatic handoff off; anything else (missing,
+  // true, or a non-boolean value) keeps the default on.
+  // A volatile field arrives as a live ref rather than a plain boolean, so unwrap
+  // it for the activation snapshot and keep the ref for the per-call reads.
+  const autoHandoffRef =
+    input.autoHandoff !== null && typeof input.autoHandoff === 'object' && typeof input.autoHandoff.get === 'function'
+      ? input.autoHandoff
+      : undefined
+  const autoHandoffRaw = autoHandoffRef === undefined ? input.autoHandoff : readRef(autoHandoffRef)
+  const autoHandoff = autoHandoffRaw === false ? false : DEFAULTS.autoHandoff
   const subagentMode = SUBAGENT_MODES.has(String(input.subagents ?? '').toLowerCase())
     ? String(input.subagents).toLowerCase()
     : DEFAULTS.subagents
@@ -174,6 +631,9 @@ function normalizeConfig(raw) {
     contextWatch,
     contextSoft,
     contextUrgent,
+    autoHandoff,
+    autoHandoffRef,
+    handoffModels: normalizeHandoffModels(input.handoffModels),
     handoffDir: typeof input.handoffDir === 'string' && input.handoffDir.trim() !== '' ? input.handoffDir.trim() : DEFAULTS.handoffDir,
     language: String(input.language ?? DEFAULTS.language).toLowerCase().startsWith('en') ? 'en' : 'zh',
     handoffPrompt: typeof input.handoffPrompt === 'string' ? input.handoffPrompt.trim().slice(0, HANDOFF_PROMPT_MAX) : DEFAULTS.handoffPrompt,
@@ -226,8 +686,12 @@ function assess(state, config) {
   return { level, ratio, turnLevel, stepLevel, contextLevel, signals }
 }
 
-/** Build the model-facing pressure block. Empty string means "say nothing". */
-function pressureText(state, assessment, config) {
+/**
+ * Build the model-facing pressure block. Empty string means "say nothing".
+ * `autoHandoff` is the value in force right now (see `createAutoState`); it
+ * defaults to the activation snapshot for callers without a live settings read.
+ */
+function pressureText(state, assessment, config, autoHandoff = config.autoHandoff) {
   if (state === undefined) return ''
   const percent = Math.round(assessment.ratio * 100)
   const attributes = [
@@ -246,6 +710,8 @@ function pressureText(state, assessment, config) {
     lines.push('handoff: already completed in this session; do not call session_handoff again.')
   } else if (state.handoffPending.length > 0) {
     lines.push('handoff: a session_handoff call is already pending; do not start another.')
+  } else if (!autoHandoff) {
+    lines.push('handoff: automatic handoff is disabled (autoHandoff: false); only the manual button triggers it.')
   } else if (assessment.level === 'urgent') {
     lines.push('handoff: urgent — finish the current atomic action, then call session_handoff before starting anything new.')
   } else if (assessment.level === 'recommended') {
@@ -261,8 +727,13 @@ function pressureText(state, assessment, config) {
   return lines.join('\n')
 }
 
-/** Static policy section shown in every system prompt. */
-function policyText(config) {
+/**
+ * The policy section shown in every system prompt. `autoHandoff` must be the
+ * value in force at assembly time: a registered section may hold a plain string,
+ * so the caller passes a factory (see the activation wiring) rather than freezing
+ * this text at activation.
+ */
+function policyText(config, autoHandoff = config.autoHandoff) {
   return `## Session longevity and handoff
 
 Long sessions accumulate context and degrade reasoning quality. The host publishes a \`<session-pressure>\` block with the current turn, step, context usage, and a level: \`low\`, \`watch\`, \`recommended\`, or \`urgent\`.
@@ -274,13 +745,15 @@ When the level is \`recommended\` or \`urgent\` AND the work is at a durable che
 
 Before calling, fill the handoff completely: goal, current state, completed work, remaining work, decisions and constraints, key files, verification, and a self-contained next prompt. The next Session cannot see this conversation, so the next prompt must stand on its own.
 
+**Important: Extract project name from README.** Before calling \`session_handoff\`, read the README file (README.md, README.rst, README.txt, etc.) in the project directory to extract the project name. Pass it as the \`projectName\` argument. This will set the new Session's title and opening line. If no README exists, infer from the project folder name or conversation context.
+
 \`session_handoff\` writes a Markdown handoff plus a searchable transcript sidecar, opens a fresh Session in the same working directory, sends the continuation prompt, and ends this turn. The fresh Session reads the handoff first and greps the transcript only when a detail is missing. After it returns successfully, stop: the new Session has already started. Do not call it mid-step, do not call it for a trivial session, and never call it from a subagent Session.
 
 When the handoff request names a next-Session mode (for example \`agentPreset: "ptc"\`), pass that exact id as the \`agentPreset\` argument. Omit \`agentPreset\` only when the request says to inherit the current mode.
 
 ${config.subagents === 'off' ? '' : `The handoff also snapshots this Session's subagents into the document. With \`subagents: "${config.subagents}"\`, still-running ones are ${config.subagents === 'interrupt' ? 'interrupted (fire-and-forget) so they stop spending tokens' : 'left running'}; the fresh Session receives a self-contained resume prompt for each unfinished subagent and respawns it with its own \`subagent\` tool. Do not rely on the fresh Session being able to message the old children directly.`}
 
-Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}%; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}%.`
+${autoHandoff ? `Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}%; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}%.` : 'Automatic handoff is disabled (`autoHandoff: false`): never call `session_handoff` on your own; only the user\'s manual handoff button triggers it.'}`
 }
 
 /** Render a bullet list, preserving multi-line items with indentation. */
@@ -720,9 +1193,42 @@ function buildHandoffMarkdown(options) {
   return lines.join('\n')
 }
 
+/**
+ * Resolve the project name for the continuation prompt.
+ *
+ * The session cwd is often the workspace root (e.g. the folder that holds all
+ * project checkouts), not the actual project folder. When the cwd is the
+ * workspace root, try to find the project name from the summary content or fall
+ * back to the workspace root's own name.
+ */
+function projectNameOf(cwd, summary) {
+  const name = basename(cwd)
+  // If the cwd itself is the `workspaces` root, there is no project folder to
+  // name; fall back to the workspace root's own name.
+  if (name.toLowerCase() === 'workspaces') return name
+  // If a parent directory is named `workspaces`, the folder directly under it
+  // is the project — that is exactly `name`.
+  // If the cwd is the workspace root (not a project folder), try to extract
+  // the project name from the summary text. Look for patterns like:
+  //   项目「XXX」 / 项目「XXX」 / project "XXX" / Project: XXX
+  if (typeof summary === 'string' && summary !== '') {
+    const patterns = [
+      /项目「([^」]+)」/,
+      /项目"([^"]+)"/,
+      /project\s+"([^"]+)"/i,
+      /Project:\s*(.+)/i,
+    ]
+    for (const re of patterns) {
+      const m = summary.match(re)
+      if (m && m[1]) return m[1].trim()
+    }
+  }
+  return name
+}
+
 /** Build the first user message for the fresh Session. */
 function buildContinuationPrompt(options) {
-  const { handoffPath, summary, nextPrompt, config, transcriptPath, subagents } = options
+  const { handoffPath, summary, nextPrompt, config, transcriptPath, subagents, cwd, projectName } = options
   const transcriptNote = typeof transcriptPath === 'string' && transcriptPath !== ''
     ? (config.language === 'en'
       ? `\n\nIf a detail is missing from the handoff document, search the full transcript on demand (do not load it whole):\n${transcriptPath}`
@@ -730,7 +1236,7 @@ function buildContinuationPrompt(options) {
     : ''
   const takeoverNote = subagentTakeoverText(subagents, config)
   if (config.language === 'en') {
-    return `You are taking over a session through a handoff.
+    return `You are taking over a handoff session for project "${projectName ?? projectNameOf(cwd, summary)}".
 
 Read the handoff document first:
 ${handoffPath}
@@ -747,7 +1253,7 @@ Requirements:
 Continuation prompt:
 ${nextPrompt}`
   }
-  return `你正在接手一个已经交接的会话。
+  return `你正在接手项目「${projectName ?? projectNameOf(cwd, summary)}」的交接会话。
 
 请先阅读交接文档：
 ${handoffPath}
@@ -939,7 +1445,7 @@ async function probeHandoffTarget(ctx, sessionId) {
 }
 
 /** Register the tool. */
-function createTool(ctx, config, completed, inFlight, getPressureState) {
+function createTool(ctx, config, completed, inFlight, getPressureState, runtime) {
   return {
     name: TOOL_NAME,
     description:
@@ -996,6 +1502,18 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
           type: 'string',
           description: 'Agent preset id for the fresh Session, chosen by the user in the handoff panel. Omit to inherit the current Session preset.',
         },
+        // Always offered: the panel's list comes from the live model catalog, so
+        // there is no "no roster configured" state to hide the argument behind.
+        // With a declared allow-list the description can name the exact pairs;
+        // against a live catalog it names the contract instead and the call site
+        // validates the pair against the roster read at that moment.
+        model: config.handoffModels.length > 0
+          ? handoffModelParameter(config.handoffModels)
+          : liveModelParameter(),
+        projectName: {
+          type: 'string',
+          description: 'The project name to use for the new Session title and continuation prompt opening line. IMPORTANT: Before calling this tool, read the README.md file (or README.rst, README.txt, etc.) in the project directory to extract the project name. If no README exists or the name cannot be determined, infer from the project folder name or conversation context. If omitted, falls back to the cwd basename.',
+        },
       },
       required: ['summary', 'nextPrompt'],
       additionalProperties: false,
@@ -1049,7 +1567,7 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
       const running = inFlight.get(session.id)
       if (running !== undefined) return await running
 
-      const operation = performHandoff({ ctx, config, session, args, exec, getPressureState })
+      const operation = performHandoff({ ctx, config, session, args, exec, getPressureState, runtime })
       inFlight.set(session.id, operation)
       try {
         const result = await operation
@@ -1064,7 +1582,7 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
 
 /** Perform the handoff: document, fresh Session, continuation prompt. */
 async function performHandoff(options) {
-  const { ctx, config, session, args, exec, getPressureState } = options
+  const { ctx, config, session, args, exec, getPressureState, runtime } = options
   const cwd = session.header.cwd ?? process.cwd()
   const labels = LABELS[config.language] ?? LABELS.zh
   const now = new Date()
@@ -1083,12 +1601,42 @@ async function performHandoff(options) {
 
   const summary = String(args?.summary ?? '').trim()
   const nextPrompt = String(args?.nextPrompt ?? '').trim()
+  const projectName = typeof args?.projectName === 'string' && args.projectName.trim() !== ''
+    ? args.projectName.trim()
+    : undefined
   const forceNew = args?.forceNew === true
   const requestedPreset = typeof args?.agentPreset === 'string' && args.agentPreset.trim() !== ''
     ? args.agentPreset.trim()
     : undefined
+  const requestedModel = args?.model !== null && typeof args?.model === 'object'
+    && typeof args.model.provider === 'string' && args.model.provider.trim() !== ''
+    && typeof args.model.model === 'string' && args.model.model.trim() !== ''
+    ? { provider: args.model.provider.trim(), model: args.model.model.trim() }
+    : undefined
   if (summary === '') throw new Error('session_handoff requires a non-empty summary')
   if (nextPrompt === '') throw new Error('session_handoff requires a non-empty nextPrompt')
+  // A requested model must be one the user was actually offered. Accepting an
+  // unknown pair would either fail inside the Host or, worse, hand the user a
+  // Session on another model than the one they picked. A declared allow-list is
+  // checked strictly. Against a live catalog the roster cached on this
+  // activation is the reference; when the catalog could not be read at all the
+  // panel was showing a fallback list, so refusing would punish the user for a
+  // Host problem - apply the pair and log the doubt instead.
+  if (requestedModel !== undefined) {
+    const matches = (rows) => (Array.isArray(rows) ? rows : [])
+      .some((row) => row.provider === requestedModel.provider && row.model === requestedModel.model)
+    const roster = runtime?.roster
+    if (config.handoffModels.length > 0 && !matches(config.handoffModels)) {
+      const allowed = config.handoffModels.map((row) => `${row.provider}/${row.model}`).join(', ') || 'none configured'
+      throw new Error(`session_handoff: model ${requestedModel.provider}/${requestedModel.model} is not one of the configured handoffModels (${allowed}). Omit the model argument to inherit the current model, or add that pair to handoffModels.`)
+    } else if (config.handoffModels.length === 0 && !matches(roster?.models)) {
+      const known = (Array.isArray(roster?.models) ? roster.models : []).map((row) => `${row.provider}/${row.model}`).join(', ') || 'none readable'
+      if (roster !== undefined && roster.source === 'catalog') {
+        throw new Error(`session_handoff: model ${requestedModel.provider}/${requestedModel.model} is not in the model list the panel offered (known: ${known}). Pick a pair the panel shows, or omit the model argument to inherit the current model.`)
+      }
+      ctx.logger?.warn?.(`session_handoff: model ${requestedModel.provider}/${requestedModel.model} is not in the readable model list (${known}, source: ${roster?.source ?? 'pending'}); applying it anyway because the catalog could not be confirmed`)
+    }
+  }
 
   // A handoff cannot continue without creating and seeding a Session. Check this
   // before writing any file so an unsupported Host leaves nothing half-done.
@@ -1216,6 +1764,31 @@ async function performHandoff(options) {
     ctx.logger?.warn?.(`session_handoff could not record the new Session id in the handoff document: ${String(error)}`)
   }
 
+  // Switch model if the user selected one, before sending the continuation
+  // prompt. selectModel is optional like the other Host services this feature
+  // reaches: when the build does not expose it, say so in the log and let the
+  // fresh Session keep the model it inherited - the handoff itself succeeded.
+  if (requestedModel !== undefined) {
+    if (typeof sessionController.selectModel === 'function') {
+      try {
+        await sessionController.selectModel({ sessionId: created.sessionId, ...requestedModel })
+      } catch (error) {
+        ctx.logger?.warn?.(`session_handoff: could not switch model to ${requestedModel.provider}/${requestedModel.model}: ${String(error)}`)
+      }
+    } else {
+      ctx.logger?.warn?.(`session_handoff: this DSH build exposes no sessionController.selectModel; the fresh Session keeps its inherited model (requested ${requestedModel.provider}/${requestedModel.model})`)
+    }
+  }
+
+  // Rename the new Session if projectName is provided.
+  if (projectName !== undefined && typeof sessionController.rename === 'function') {
+    try {
+      await sessionController.rename({ sessionId: created.sessionId, title: projectName })
+    } catch (error) {
+      ctx.logger?.warn?.(`session_handoff: could not rename new Session to "${projectName}": ${String(error)}`)
+    }
+  }
+
   const continuation = buildContinuationPrompt({
     handoffPath,
     summary: normalized.summary,
@@ -1223,6 +1796,8 @@ async function performHandoff(options) {
     config,
     transcriptPath,
     subagents,
+    cwd,
+    projectName,
   })
   try {
     await sessionController.prompt(
@@ -1301,7 +1876,7 @@ function readPressureState(handle, projections, session) {
 }
 
 /** Register the pressure projection. */
-function registerProjection(ctx, config, getPresets) {
+function registerProjection(ctx, config, getPresets, runtime) {
   const projections = serviceOf(ctx, 'sessionProjections')
   if (projections === undefined || typeof projections.register !== 'function') {
     ctx.logger?.warn?.('session-handoff: this DSH build exposes no sessionProjections service; pressure metrics and the panel status stay empty until it returns')
@@ -1355,8 +1930,18 @@ function registerProjection(ctx, config, getPresets) {
           handoffSucceeded: state.handoffSucceeded,
           newSessionId: state.newSessionId ?? null,
           autoOpenNewSession: config.autoOpenNewSession,
+          // The live value, not the activation snapshot: the panel's switch shows what
+          // the Host's volatile config ref (or, without one, the settings service)
+          // holds right now, and `…Source` says how sure we are. `autoHandoff` is
+          // evaluated first so `autoHandoffSource` below reports the same read.
+          autoHandoff: effectiveAutoHandoff(runtime, config),
+          autoHandoffSource: runtime?.auto?.source ?? 'config',
+          autoHandoffError: runtime?.auto?.error ?? null,
           handoffPrompt: config.handoffPrompt,
           presets: typeof getPresets === 'function' ? getPresets() : [],
+          models: runtime?.roster?.models ?? config.handoffModels,
+          modelSource: runtime?.roster?.source ?? 'pending',
+          modelFailures: runtime?.roster?.failures ?? [],
         }
       },
     },
@@ -1433,9 +2018,10 @@ function registerProjection(ctx, config, getPresets) {
 }
 
 // Only core services are hard requirements. Subagents, sessionController,
-// sessionQuery, sessionPersistence, workspaceRegistry and agentPresets are
-// resolved through serviceOf(), so a DSH build that renames, moves, or drops
-// one of them degrades to a warning instead of blocking activation.
+// sessionQuery, sessionPersistence, workspaceRegistry, agentPresets, settings and
+// modelController are resolved through serviceOf(), so a DSH build that renames,
+// moves, or drops one of them degrades to a warning (or to the activation config
+// for `autoHandoff`) instead of blocking activation.
 export const inject = ['tools', 'systemPrompt', 'sessionProjections']
 
 /** Activate the bundle. */
@@ -1445,11 +2031,19 @@ export async function apply(ctx, rawConfig) {
   const inFlight = new Map()
   let presets = []
   let pressureHandle
+  // Live mirrors of the two values the handoff panel owns: the model roster (from
+  // the model catalog) and `autoHandoff` (from the settings service). They are
+  // refreshed under throttles and read synchronously by the policy section, the
+  // pressure block, the tool, and the projection.
+  const runtime = {
+    roster: createRosterState(config),
+    auto: createAutoState(config),
+  }
   const projections = serviceOf(ctx, 'sessionProjections')
   try {
     // 0.2.2+/0.3 return an awaitable handle; 0.2.0/0.2.1 return a synchronous
     // disposer and must be read through the registry-level stateOf fallback.
-    pressureHandle = await registerProjection(ctx, config, () => presets)
+    pressureHandle = await registerProjection(ctx, config, () => presets, runtime)
   } catch (error) {
     ctx.logger?.warn?.(`session-handoff: the pressure projection could not be registered on this DSH build (${String(error)}); continuing without pressure metrics`)
   }
@@ -1473,6 +2067,12 @@ export async function apply(ctx, rawConfig) {
     }
     refreshPresets()
 
+    // Warm both live reads once at activation. Failures are recorded on the state
+    // (and shown by the panel) rather than thrown: a build without the settings or
+    // model-catalog service must still activate.
+    ensureRoster(ctx, config, runtime.roster)
+    ensureAutoHandoff(ctx, runtime.auto)
+
     const disposers = []
     // Each contribution is installed independently: a DSH build that changes
     // one API shape (systemPrompt.context, tools.register, ...) must not take
@@ -1489,7 +2089,9 @@ export async function apply(ctx, rawConfig) {
     install('the Session policy section', () => ctx.systemPrompt.section({
       name: 'session-handoff-policy',
       order: 650,
-      text: policyText(config),
+      // A section may hold a factory, so the auto-handoff sentence follows the
+      // live value instead of the wording frozen at activation.
+      text: () => policyText(config, effectiveAutoHandoff(runtime, config)),
     }))
     install('the pressure context block', () => ctx.systemPrompt.context({
       name: 'session-handoff-pressure',
@@ -1499,10 +2101,14 @@ export async function apply(ctx, rawConfig) {
         if (agent?.session === undefined) return ''
         const state = getPressureState(agent.session)
         if (state === undefined) return ''
-        return pressureText(state, assess(state, config), config)
+        // Every prompt assembly is a natural, throttled refresh point: a switch
+        // flipped in the panel is reflected in the next request's policy wording.
+        ensureAutoHandoff(ctx, runtime.auto)
+        ensureRoster(ctx, config, runtime.roster)
+        return pressureText(state, assess(state, config), config, effectiveAutoHandoff(runtime, config))
       },
     }))
-    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, getPressureState)))
+    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, getPressureState, runtime)))
     return () => {
       stopped = true
       if (presetTimer !== undefined) clearTimeout(presetTimer)

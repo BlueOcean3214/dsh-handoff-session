@@ -31,7 +31,105 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // Cordis only exposes what this bundle declares in its own `inject` list, so
+    // `ctx.remote` exists here because 'remote', 'remote.models' and
+    // 'remote.settings' are declared below. The read is still guarded: a Web shell
+    // that has not grown one of those namespaces must degrade to the honest
+    // fallback notes instead of failing the whole client entry.
+    const remoteOf = (ctx, name) => {
+      try {
+        return ctx.remote[name]
+      } catch {
+        return undefined
+      }
+    }
+
     const PROJECTION_KEY = 'sessionHandoffPressure'
+
+    // The settings namespace is the profile ENTRY id, not the npm package name:
+    // the Host keys its settings rows by the id the profile row carries.
+    const SETTINGS_NS = 'session-handoff'
+
+    // Calls made through `ctx.remote.*` answer with a RemoteResult:
+    // `{ ok: true, value }` or `{ ok: false, error: { code, message } }`
+    // (dsh-typert-protocol: every generated Remote method resolves to this).
+    // The host-side lane and older builds return the payload directly, so a
+    // value without an `ok` flag passes through untouched.
+    function unwrapRemote(value) {
+      if (value === null || typeof value !== 'object' || !('ok' in value)) return value
+      if (value.ok === false) {
+        const failure = value.error
+        const code = typeof failure?.code === 'string' ? failure.code : ''
+        const reason = typeof failure === 'string'
+          ? failure
+          : String(failure?.message ?? failure ?? 'the host refused the call')
+        const error = new Error(code !== '' ? `${code}: ${reason}` : reason)
+        // RemoteFailure is discriminated by its stable `code`, so keep it on the
+        // thrown error instead of burying it inside the message text.
+        if (code !== '') error.code = code
+        throw error
+      }
+      return value.value
+    }
+
+    /** Unwrap a `describe()` answer: a bare array, or `{ namespaces: [...] }`. */
+    function settingsRow(listed, ns = SETTINGS_NS) {
+      const rows = Array.isArray(listed) ? listed : Array.isArray(listed?.namespaces) ? listed.namespaces : []
+      return rows.find((row) => row !== null && typeof row === 'object' && row.ns === ns)
+    }
+
+    function isConflict(error) {
+      return error?.code === 'settings/conflict'
+        || /settings\/conflict/i.test(String(error?.message ?? error))
+    }
+
+    /**
+     * Write `autoHandoff` into the profile through the Host settings service, the
+     * same row the settings UI edits. `mutate` is the precise lane; `update` is the
+     * older merge lane. A stale revision (someone else saved first) is retried once
+     * against a freshly read revision - anything else is left for the caller to show.
+     * Resolves with the fresh namespace view the write itself returned (the host
+     * hands it back on success); it may be undefined on the pass-through lane.
+     */
+    async function saveAutoHandoff(settings, value, revision) {
+      const write = async (expected) => {
+        if (typeof settings.mutate === 'function') {
+          return unwrapRemote(await settings.mutate(SETTINGS_NS, [{ op: 'set', path: ['autoHandoff'], value }], expected))
+        }
+        if (typeof settings.update === 'function') {
+          return unwrapRemote(await settings.update(SETTINGS_NS, { autoHandoff: value }, expected))
+        }
+        throw new Error('this DSH build exposes no settings write API')
+      }
+      try {
+        return await write(revision)
+      } catch (error) {
+        if (!isConflict(error) || typeof settings.describe !== 'function') throw error
+        const row = settingsRow(unwrapRemote(await settings.describe()))
+        return await write(typeof row?.revision === 'number' ? row.revision : undefined)
+      }
+    }
+
+    /** ModelCatalog groups into picker rows: `group.id`/`model.id` plus a readable label. */
+    function catalogRows(catalog) {
+      const seen = new Set()
+      const rows = []
+      for (const group of Array.isArray(catalog?.groups) ? catalog.groups : []) {
+        const provider = typeof group?.id === 'string' ? group.id.trim() : ''
+        if (provider === '') continue
+        const groupName = typeof group?.name === 'string' && group.name.trim() !== '' ? group.name.trim() : provider
+        for (const entry of Array.isArray(group?.models) ? group.models : []) {
+          const model = typeof entry?.id === 'string' ? entry.id.trim() : ''
+          if (model === '') continue
+          const key = `${provider}/${model}`
+          if (seen.has(key)) continue
+          seen.add(key)
+          const modelName = typeof entry?.name === 'string' && entry.name.trim() !== '' ? entry.name.trim() : model
+          rows.push({ provider, model, label: `${groupName} · ${modelName}` })
+        }
+      }
+      return rows
+    }
 
     const DICT = {
       zh: {
@@ -54,6 +152,10 @@ window.__ModuleLoader__.load({
         modeBroken: '（不可用）',
         modeDefault: '默认',
         modePrompt: '下个会话模式：{name}（agentPreset: "{id}"）。请在调用 session_handoff 时把 agentPreset 设为 "{id}"。',
+        model: '下个会话模型',
+        modelInherit: '继承当前默认',
+        modelHint: '新会话用这个模型启动',
+        modelPrompt: '下个会话模型：{label}（provider: "{provider}", model: "{model}"）。请在调用 session_handoff 时把 model 设为 {"provider": "{provider}", "model": "{model}"}。',
         threshold: '建议阈值',
         step1: '写入交接文档',
         step2: '开启新会话',
@@ -83,6 +185,26 @@ window.__ModuleLoader__.load({
         promptSourceConfig: '当前使用插件配置里的文案，点「编辑」可在这台设备上覆盖。',
         promptSave: '保存',
         promptReset: '恢复默认',
+        autoTitle: '自动交接',
+        autoOnState: '开',
+        autoOffState: '关',
+        autoHint: '开关写进 DSH 的设置，和设置面板改的是同一项。',
+        autoFromSettings: '当前值读自 DSH 设置，改完立刻影响模型的交接策略。',
+        autoFromVolatile: '当前值来自插件配置，模型每次装配提示词都会重新读取。',
+        autoFromConfig: '读不到设置服务，这里显示的是插件配置里的值；改配置文件要等插件重载才影响模型行为。',
+        autoSaving: '保存中…',
+        autoFailed: '保存失败：{reason}',
+        autoNoService: '这个 DSH 版本没有向插件开放设置读写，只能改配置文件。',
+        autoNoRow: 'DSH 里还没有这个插件的设置项：这个插件的宿主半没有向 DSH 登记可即时生效的设置，面板暂时读不到当前值。',
+        autoUnconfirmed: '写入被接受了，但 DSH 设置读回的还是旧值：宿主没有取到这次修改，开关按宿主确认的值显示。',
+        // For "describe threw after an accepted write" only - never for a missing
+        // settings row (that is autoNoRow): without a row nothing was written.
+        autoUnreadable: '写入被接受了，但读不回 DSH 设置当前的值，无法确认宿主是否已经生效。',
+        modelFromCatalog: '清单来自 DSH 当前可用的模型。',
+        modelFromFallback: '读不到模型清单，这里只能列内置的备用模型。',
+        modelEmpty: '读不到任何模型，新会话只能继承当前默认模型。',
+        modelProblems: '这些供应商没读到：{list}',
+        modelFailed: '模型清单读取失败：{reason}',
       },
       en: {
         title: 'Session handoff',
@@ -104,6 +226,10 @@ window.__ModuleLoader__.load({
         modeBroken: ' (unavailable)',
         modeDefault: 'default',
         modePrompt: 'Next session mode: {name} (agentPreset: "{id}"). When calling session_handoff, set agentPreset to "{id}".',
+        model: 'Next session model',
+        modelInherit: 'Inherit current default',
+        modelHint: 'The fresh session starts with this model',
+        modelPrompt: 'Next session model: {label} (provider: "{provider}", model: "{model}"). When calling session_handoff, set model to {"provider": "{provider}", "model": "{model}"}.',
         threshold: 'Suggested at',
         step1: 'Write the handoff',
         step2: 'Open a fresh session',
@@ -133,6 +259,26 @@ window.__ModuleLoader__.load({
         promptSourceConfig: 'Using the wording from the plugin config. Edit it to override on this device.',
         promptSave: 'Save',
         promptReset: 'Reset',
+        autoTitle: 'Auto handoff',
+        autoOnState: 'On',
+        autoOffState: 'Off',
+        autoHint: 'The switch writes the DSH setting - the same row the settings panel edits.',
+        autoFromSettings: 'Read from the DSH settings; the change reaches the model policy at once.',
+        autoFromVolatile: 'Read from the plugin config, re-read every time the prompt is assembled.',
+        autoFromConfig: 'No settings service: this shows the plugin config value; editing the config file only takes effect after the plugin reloads.',
+        autoSaving: 'Saving…',
+        autoFailed: 'Save failed: {reason}',
+        autoNoService: 'This DSH build does not let plugins write settings; edit the config file instead.',
+        autoNoRow: 'DSH has no settings entry for this plugin yet: its host half registered nothing that takes effect live, so the panel cannot read the current value.',
+        // Paired with zh autoNoRow; autoUnreadable is only for "describe threw
+        // after an accepted write" - never for a missing settings row.
+        autoUnconfirmed: 'The write was accepted, but the DSH settings still report the old value: the host did not pick up this change, so the switch shows what the host confirms.',
+        autoUnreadable: 'The write was accepted, but the current value could not be read back from the DSH settings, so it is unknown whether the host applied it.',
+        modelFromCatalog: 'Listed from the models DSH can use right now.',
+        modelFromFallback: 'The model catalog was unreachable; only the built-in fallback pair is listed.',
+        modelEmpty: 'No model could be read; the fresh session can only inherit the current default.',
+        modelProblems: 'Unreachable providers: {list}',
+        modelFailed: 'Could not read the model list: {reason}',
       },
     }
 
@@ -264,14 +410,23 @@ window.__ModuleLoader__.load({
     }
 
     function HandoffStrip(props) {
-      const { useProjection, inputActions, sessionId, t, getUiWorkspace, getSessions } = props
+      const { useProjection, inputActions, sessionId, t, getUiWorkspace, getSessions, getSettings, getModels } = props
       const view = useProjection(PROJECTION_KEY)
       const [open, setOpen] = React.useState(false)
       const [sent, setSent] = React.useState(false)
       const [preset, setPreset] = React.useState('')
+      const [modelId, setModelId] = React.useState('')
       const [editing, setEditing] = React.useState(false)
       const [draftPrompt, setDraftPrompt] = React.useState('')
       const [customPrompt, setCustomPrompt] = React.useState(readStoredPrompt())
+      // `{ value, revision, error, busy }` read straight from the Host settings
+      // service; null until the first read lands, so the projection value is the
+      // display fallback and a failed read is stated instead of guessed away.
+      const [autoState, setAutoState] = React.useState(null)
+      // `{ rows, problems, error }` read from the Host model catalog on this
+      // device; null until the first read lands, then the projection roster is
+      // the fallback so the picker is never empty for no reason.
+      const [modelState, setModelState] = React.useState(null)
       const rootRef = React.useRef(null)
 
       React.useEffect(() => {
@@ -343,6 +498,34 @@ window.__ModuleLoader__.load({
       const presets = Array.isArray(view?.presets)
         ? view.presets.filter((row) => row !== null && typeof row === 'object' && typeof row.id === 'string' && row.id !== '')
         : []
+      const models = Array.isArray(view?.models)
+        ? view.models.filter((row) => row !== null && typeof row === 'object' && typeof row.provider === 'string' && typeof row.model === 'string')
+        : []
+      // The catalog read on this device wins over the roster the Host projected,
+      // because it is the newer answer to the same question.
+      const catalogList = Array.isArray(modelState?.rows) ? modelState.rows : []
+      const pickerRows = catalogList.length > 0 ? catalogList : models
+      const modelNote = pickerRows.length === 0
+        ? t('modelEmpty')
+        : catalogList.length > 0
+          ? t('modelFromCatalog')
+          : t('modelFromFallback')
+      const modelProblems = (
+        Array.isArray(modelState?.problems) && modelState.problems.length > 0
+          ? modelState.problems
+          : (Array.isArray(view?.modelFailures) ? view.modelFailures : []).map((row) => String(row?.provider ?? '?'))
+      )
+        .filter((text) => text !== '' && text !== 'unknown')
+        .join('、')
+      // The note names where the list came from, lists the providers that failed,
+      // and - when the catalog call itself was refused - quotes the host's own
+      // reason instead of quietly showing a shorter list.
+      const modelHintParts = [modelNote]
+      if (modelProblems.length > 0) modelHintParts.push(t('modelProblems').replace('{list}', modelProblems))
+      if (typeof modelState?.error === 'string' && modelState.error !== '') {
+        modelHintParts.push(t('modelFailed').replace('{reason}', modelState.error))
+      }
+      const modelHintText = modelHintParts.join(' ')
       const succeeded = view?.handoffSucceeded === true
       const pending = view?.handoffPending === true || sent
       const accent = succeeded ? LEVEL_COLOR.low : LEVEL_COLOR[level] ?? LEVEL_COLOR.low
@@ -388,6 +571,151 @@ window.__ModuleLoader__.load({
         setDraftPrompt(defaultPrompt)
       }, [defaultPrompt])
 
+      // Auto-handoff is a real setting: the panel reads the row the settings page
+      // edits and writes it back. `view.autoHandoff` (which already carries the
+      // Host's live value) is only the fallback while no read has landed.
+      // While a write is in flight the panel shows the value it asked for, so a
+      // click is never invisible; as soon as the re-read lands the host's own answer
+      // wins - including the case where it did NOT change, which is then said out
+      // loud instead of leaving a stale label up.
+      const autoFromSettings = typeof autoState?.value === 'boolean'
+      const autoPending = typeof autoState?.pending === 'boolean' ? autoState.pending : undefined
+      const autoBusy = autoState?.busy === true
+      const autoOn = autoPending !== undefined
+        ? autoPending
+        : autoFromSettings ? autoState.value : view?.autoHandoff !== false
+      const autoError = autoState?.error === undefined || autoState.error === null ? '' : String(autoState.error)
+      // The note is deliberately revision-free: the number means nothing to the
+      // user; the revision stays purely internal (expected-revision on writes).
+      const autoNote = autoBusy
+        ? t('autoSaving')
+        : autoError !== ''
+          ? autoError
+          : autoState?.unconfirmed === 'old'
+            ? t('autoUnconfirmed')
+            : autoState?.unconfirmed === 'unknown'
+              ? t('autoUnreadable')
+              : autoFromSettings
+                ? t('autoFromSettings')
+                : view?.autoHandoffSource === 'volatile'
+                  ? t('autoFromVolatile')
+                  : t('autoFromConfig')
+
+      const readAutoState = React.useCallback(async (expected) => {
+        const settings = getSettings?.()
+        if (settings === undefined || typeof settings.describe !== 'function') {
+          setAutoState({ value: null, revision: undefined, error: t('autoNoService'), busy: false, pending: undefined })
+          return
+        }
+        try {
+          const row = settingsRow(unwrapRemote(await settings.describe()))
+          // `remote.settings` answers with a RemoteResult; a bare host-side list
+          // still passes through unwrapRemote untouched.
+          const value = typeof row?.value?.autoHandoff === 'boolean' ? row.value.autoHandoff : null
+          const revision = typeof row?.revision === 'number' ? row.revision : undefined
+          // No row at all (before or after a write) is case (a): nothing was
+          // written into nothing - say the plugin has no settings entry, never
+          // claim a write. Only a WRONG boolean after a write is case (b) 'old'.
+          setAutoState({
+            value,
+            revision,
+            error: value === null ? t('autoNoRow') : undefined,
+            busy: false,
+            pending: undefined,
+            unconfirmed: value !== null && expected !== undefined && value !== expected ? 'old' : undefined,
+          })
+        } catch (error) {
+          setAutoState({
+            value: null,
+            revision: undefined,
+            error: expected === undefined
+              ? t('autoFailed').replace('{reason}', String(error))
+              : `${t('autoUnreadable')} - ${String(error)}`,
+            busy: false,
+            pending: undefined,
+            unconfirmed: expected === undefined ? undefined : 'unknown',
+          })
+        }
+      }, [getSettings, t])
+
+      const readModelList = React.useCallback(async () => {
+        const modelsApi = getModels?.()
+        if (modelsApi === undefined || typeof modelsApi.catalog !== 'function') {
+          setModelState({ rows: [], problems: [], error: undefined })
+          return
+        }
+        try {
+          const catalog = unwrapRemote(await modelsApi.catalog())
+          const rows = catalogRows(catalog)
+          const problems = (Array.isArray(catalog?.failures) ? catalog.failures : [])
+            .map((row) => String(row?.id ?? row?.provider ?? ''))
+            .filter((text) => text !== '')
+          setModelState({ rows, problems, error: undefined })
+        } catch (error) {
+          setModelState({ rows: [], problems: [], error: String(error) })
+        }
+      }, [getModels, t])
+
+      // Reading only when the popover opens keeps the strip chatty-free: nobody
+      // needs a catalog poll for a panel that is closed. Coming back to the window
+      // re-reads, so a value changed elsewhere - or one the host applied late -
+      // shows up without a timer spinning in the background.
+      React.useEffect(() => {
+        if (!open) return undefined
+        void readAutoState()
+        void readModelList()
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+        const onFocus = () => {
+          void readAutoState()
+          void readModelList()
+        }
+        window.addEventListener('focus', onFocus)
+        return () => {
+          if (typeof window.removeEventListener === 'function') window.removeEventListener('focus', onFocus)
+        }
+      }, [open, readAutoState, readModelList])
+
+      const toggleAutoHandoff = React.useCallback(() => {
+        const settings = getSettings?.()
+        if (settings === undefined || (typeof settings.mutate !== 'function' && typeof settings.update !== 'function')) {
+          setAutoState((prev) => ({ ...(prev ?? {}), error: t('autoNoService'), pending: undefined }))
+          return
+        }
+        const next = !autoOn
+        // Optimistic: the label and aria state flip the moment the user clicks, so
+        // the click is never invisible. `readAutoState(next)` below replaces it with
+        // what the host actually holds.
+        setAutoState((prev) => ({ ...(prev ?? {}), pending: next, busy: true, error: undefined, unconfirmed: undefined }))
+        saveAutoHandoff(settings, next, autoState?.revision)
+          .then((written) => {
+            // Strongest signal first: the fresh namespace view the write itself
+            // returned. If the host's own answer already carries the requested
+            // value, it is confirmed - no second describe() round needed.
+            if (typeof written?.value?.autoHandoff === 'boolean') {
+              setAutoState({
+                value: written.value.autoHandoff,
+                revision: typeof written.revision === 'number' ? written.revision : undefined,
+                error: undefined,
+                busy: false,
+                pending: undefined,
+                unconfirmed: written.value.autoHandoff === next ? undefined : 'old',
+              })
+              return undefined
+            }
+            return readAutoState(next)
+          })
+          .catch((error) => {
+            // Rejected: drop the optimistic value so the display returns to the last
+            // state the host confirmed, and show the host's reason.
+            setAutoState((prev) => ({
+              ...(prev ?? {}),
+              busy: false,
+              pending: undefined,
+              error: t('autoFailed').replace('{reason}', String(error)),
+            }))
+          })
+      }, [autoOn, autoState?.revision, getSettings, readAutoState, t])
+
       const requestHandoff = React.useCallback(() => {
         if (inputActions === undefined || succeeded) return
         let prompt = activePrompt
@@ -399,11 +727,18 @@ window.__ModuleLoader__.load({
         if (chosen !== undefined && chosen.broken !== true) {
           prompt += `\n\n${t('modePrompt').replace('{name}', chosen.name ?? chosen.id).replaceAll('{id}', chosen.id)}`
         }
+        const chosenModel = pickerRows.find((row) => `${row.provider}/${row.model}` === modelId)
+        if (chosenModel !== undefined) {
+          prompt += `\n\n${t('modelPrompt')
+            .replace('{label}', chosenModel.label ?? `${chosenModel.provider}/${chosenModel.model}`)
+            .replaceAll('{provider}', chosenModel.provider)
+            .replaceAll('{model}', chosenModel.model)}`
+        }
         inputActions.setDraft(prompt)
         inputActions.submit()
         setSent(true)
         setOpen(false)
-      }, [activePrompt, inputActions, level, preset, presets, ratio, step, succeeded, t, turn])
+      }, [activePrompt, inputActions, level, modelId, pickerRows, preset, presets, ratio, step, succeeded, t, turn])
 
       const openNewSession = React.useCallback(() => {
         const id = view?.newSessionId
@@ -513,6 +848,33 @@ window.__ModuleLoader__.load({
               ),
             h(
               'div',
+              { className: 'dsh-handoff-mode' },
+              h(
+                'label',
+                { className: 'dsh-handoff-mode-label' },
+                t('model'),
+                h(
+                  'select',
+                  {
+                    className: 'dsh-handoff-mode-select',
+                    value: modelId,
+                    disabled: pickerRows.length === 0,
+                    onChange: (event) => setModelId(event.target.value),
+                  },
+                  h('option', { value: '' }, t('modelInherit')),
+                  ...pickerRows.map((row) =>
+                    h(
+                      'option',
+                      { key: `${row.provider}/${row.model}`, value: `${row.provider}/${row.model}` },
+                      row.label ?? `${row.provider}/${row.model}`,
+                    ),
+                  ),
+                ),
+              ),
+              h('span', { className: 'dsh-handoff-mode-hint' }, modelHintText),
+            ),
+            h(
+              'div',
               { className: 'dsh-handoff-prompt' },
               h(
                 'div',
@@ -558,6 +920,28 @@ window.__ModuleLoader__.load({
                     ),
                   )
                 : h('p', { className: 'dsh-handoff-prompt-current' }, promptSource),
+            ),
+            h(
+              'div',
+              { className: 'dsh-handoff-mode' },
+              h(
+                'label',
+                { className: 'dsh-handoff-mode-label' },
+                t('autoTitle'),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-handoff-auto-toggle',
+                    role: 'switch',
+                    'aria-checked': autoOn ? 'true' : 'false',
+                    disabled: autoBusy,
+                    onClick: toggleAutoHandoff,
+                  },
+                  autoOn ? t('autoOnState') : t('autoOffState'),
+                ),
+              ),
+              h('span', { className: 'dsh-handoff-mode-hint' }, autoNote),
             ),
             h(
               'div',
@@ -769,6 +1153,23 @@ window.__ModuleLoader__.load({
         font: inherit;
         font-size: 11px;
     }
+      .dsh-handoff-auto-toggle {
+        margin-left: 6px;
+        padding: 1px 8px;
+        border: 1px solid var(--dsw-alias-separator-default, rgba(0,0,0,.14));
+        border-radius: 999px;
+        background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.05));
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .dsh-handoff-auto-toggle:hover { background: var(--dsw-alias-bg-layer-3, rgba(0,0,0,.09)); }
+      .dsh-handoff-auto-toggle:focus-visible {
+        outline: 2px solid var(--dsw-static-blue-500, #2563eb);
+        outline-offset: 1px;
+      }
+      .dsh-handoff-auto-toggle:disabled { opacity: .6; cursor: default; }
       .dsh-handoff-mode-hint { font-size: 10px; opacity: .75; }
       .dsh-handoff-metric-head {
         display: flex;
@@ -903,10 +1304,14 @@ window.__ModuleLoader__.load({
     `
 
     return {
-      // Only the slot registry is required. locale, uiWorkspace and sessions are
-      // read defensively so a newer Web shell that renames one cannot stop the
-      // strip from mounting.
-      inject: ['slots'],
+      // Cordis gives a bundle only what its own `inject` list declares, and that
+      // rule covers the generated `remote.*` namespaces too: without 'remote',
+      // 'remote.models' and 'remote.settings' here, `ctx.remote` never exists in
+      // this scope, the catalog read and the autoHandoff write both die at the
+      // context proxy, and the panel can only ever show the fallback note.
+      // locale, uiWorkspace and sessions stay undeclared on purpose - they are
+      // read defensively so a renamed service cannot stop the strip from mounting.
+      inject: ['slots', 'remote', 'remote.models', 'remote.settings'],
       apply(ctx) {
         const locale = serviceOf(ctx, 'locale')
         const translate = locale?.bind?.('session-handoff')
@@ -948,10 +1353,14 @@ window.__ModuleLoader__.load({
               (props) =>
                 h(HandoffStrip, {
                   ...props,
-                  t,
-                  getUiWorkspace: () => serviceOf(ctx, 'uiWorkspace'),
-                  getSessions: () => serviceOf(ctx, 'sessions'),
-                }),
+                t,
+                getUiWorkspace: () => serviceOf(ctx, 'uiWorkspace'),
+                getSessions: () => serviceOf(ctx, 'sessions'),
+                // Both go through the declared `remote` namespace; a shell that has
+                // not grown one of them still renders the panel with honest notes.
+                getSettings: () => remoteOf(ctx, 'settings'),
+                getModels: () => remoteOf(ctx, 'models'),
+              }),
             ),
           )
         } catch (error) {

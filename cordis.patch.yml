@@ -43,3 +43,13 @@
         subagentMaxItems: 8
         # Per-field character cap for a subagent's task/progress excerpt.
         subagentChars: 900
+        # Whether the model may call session_handoff on its own. Declared
+        # volatile: the handoff panel flips it through the Host settings service
+        # (the same row the settings page edits) and the model-facing policy text
+        # follows the new value on the next prompt assembly - no reload needed.
+        autoHandoff: true
+        # Optional allow-list for the panel's "next session model" picker: one
+        # { provider, model } pair per row. Leave it empty to list whatever
+        # models DSH can route right now; non-empty = only these pairs, and a
+        # tool argument outside them is rejected.
+        handoffModels: []

@@ -109,16 +109,20 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 配置在 `cordis.patch.yml` 的 `config` 里。改完把 bundle 关掉再打开（`plugin_manager` 的 `set_bundle`），Host 会重新读取包内 patch；只改 JS 不会热更新 Host 半。
 
+一个例外：`autoHandoff` 在插件里标了 volatile，面板上的开关直接写宿主设置、当场生效，不用重载（见「自动交接」）。
+
 | 键 | 默认 | 含义 |
 | --- | --- | --- |
 | `turnsWatch` / `turnsSoft` / `turnsUrgent` | 10 / 20 / 30 | 轮数阈值 |
 | `stepsWatch` / `stepsSoft` / `stepsUrgent` | 250 / 500 / 900 | 步数阈值 |
 | `contextWatch` / `contextSoft` / `contextUrgent` | 0.40 / 0.60 / 0.85 | 上下文占用比例阈值 |
+| `autoHandoff` | `true` | 是否允许自动交接：`true` = 压力到 `recommended` / `urgent` 时模型自己在干净检查点交接；`false` = 只有手动点「会话交接」才交接。面板上的开关改的就是这一项，改完立刻影响模型行为（详见「自动交接」） |
 | `handoffDir` | `.dsh/handoffs` | 相对会话 cwd 的交接文档目录 |
 | `language` | `zh` | 文档和续接提示语言，`zh` 或 `en` |
 | `handoffPrompt` | 空 | “现在交接”发出去的指令文案；空 = 内置文案。支持 `{level}` `{pct}` `{turn}` `{step}` 占位符 |
 | `concludeTurn` | `true` | 交接成功后立刻结束旧回合 |
 | `autoOpenNewSession` | `true` | 交接成功后 Client 半自动切到新会话 |
+| `handoffModels` | 空数组 | 「下个会话模型」的可选白名单，每行 `{ provider, model }`；空 = 不过滤，清单取自 DSH 当前可用的模型（详见「下个会话模型」） |
 | `transcript` | `true` | 额外导出一份可检索的完整转录旁路 |
 | `transcriptMaxChars` | `120000` | 转录字符上限，超出时省略中段 |
 | `transcriptReasoning` | `false` | 是否把模型 reasoning 也写进转录 |
@@ -159,13 +163,52 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 两种都支持 `{level}`（当前等级文字）、`{pct}`（上下文占比）、`{turn}`、`{step}` 占位符，发送前会替换成当前值；留空即用内置文案。
 - 选了「下个会话模式」时，模式说明仍然会追加在指令末尾，不受自定义文案影响。
 
+### 自动交接
+
+`autoHandoff`（布尔，默认 `true`）管的是“模型能不能自己发起交接”，阈值只决定“什么时候算有压力”，两者分开：
+
+- `true`：系统提示里的策略段允许模型在 `level` 到 `recommended` / `urgent`、且处于可持久化检查点时自己调用 `session_handoff`；`<session-pressure>` 里同时带上当前阈值。
+- `false`：策略段改成“任何情况下都不要自己调用 `session_handoff`，只有用户点「会话交接」按钮才交接”。压力投影、面板进度和状态点照常显示，只是模型不会自己动手。
+
+改这一项有两条路，落到的是同一份配置：
+
+- **面板上的开关**：点开「会话交接」，「自动交接」右边就是「开 / 关」。它写的是 DSH 设置里 `session-handoff` 这一项，和「设置」页面改的是同一行；写完重新读回来再显示，面板上那句说明还会写明当前值是从哪读到的。
+- **配置文件**：`cordis.patch.yml` 里的 `autoHandoff`，适合装机时定默认值。
+
+关于生效时机与失败：
+
+- 这一项在插件里标了 volatile，Host 每次装配系统提示词时重新读取，**不用把 bundle 关掉再打开，也不用重启 DSH**。自测里就有一次“改值之后不重载，策略文字当场翻面”的用例。
+- 开关只负责把值写进 DSH 设置。写不进去时（这个 DSH 版本没向插件开放设置读写、设置里还没有这一项、或权限被拒），面板直接把原因显示在那行说明里，不假装已经改好；此时改配置文件照常可用。
+- 不做每份浏览器各自一套的本机覆盖：显示的状态必须和宿主实际行为一致。
+
+### 下个会话模型
+
+交接面板里始终有「下个会话模型」下拉框，决定**新会话**用哪个模型起跑；保持首项「继承当前默认」就沿用当前会话的模型。
+
+- 清单从哪来：面板打开时向 DSH 问一次当前可用的模型，按“供应商名 · 模型名”列出；问不到就退回 Host 投影的清单，再问不到就只列内置的一对外壳默认值，并在下拉框下面写明“读不到模型清单”。读取失败的供应商也会点名。
+- `handoffModels`（数组，默认空）是可选白名单／覆盖：留空＝不过滤，清单就是 DSH 当下能路由的那些；非空＝只允许列出的配对。
+
+```yaml
+config:
+  handoffModels:                # 可选；留空 = 用 DSH 当前可用的模型
+    - provider: <provider id>   # 与 DSH 模型列表里的 provider 一致
+      model: <model id>         # 该 provider 下的 model id
+```
+
+- 选了某一项时，发出去的指令末尾会附上“下个会话模型：…”一行，模型调用 `session_handoff` 时把这个可选参数带回来。
+- `model` 参数始终在工具的参数表里，不再取决于有没有配清单。校验分两种：配了白名单时严格按白名单拒绝；没配白名单、而清单确实取自模型目录时，目录里没有的配对同样在写交接文档、建会话之前被拒绝。目录没读到（只能用备用清单）时只在 Host 日志留一行 warning 并照原样应用——读不到目录不该打断用户的交接。
+- 被拒绝时错误信息里列出允许的取值（也提示可以干脆不传 `model` 改为继承）。清单在读取时会规范化：`provider` 或 `model` 为空、整行不是对象的行丢掉，重复的 `provider/model` 只留一条。
+- 真正的切换发生在新会话建好之后、发续接提示之前，走 `sessionController.selectModel`。宿主没暴露这个方法、或该调用报错时，只在 Host 日志留一行 warning，新会话沿用继承到的模型，交接本身照常成功。
+- 面板能否读到模型目录取决于 DSH 是否允许 bundle 调用 `remote.models`；不允许时走上面那条退回路径，交接照常。
+- `handoffModels` 白名单本身仍然只在插件启动时读一次：改完把 bundle 关掉再打开（或重启 DSH）才生效。
+
 ## 兼容性
 
 - `package.json` 声明 `engines.dsh: ">=0.2.0-rc.2 <0.4.0-0"`、`engines.node: ">=20"`；当前真机验证用的是 DSH 桌面版 `0.3.0-rc.2`，0.2.0/0.2.1 旧投影 API 通过自测模拟验证。DSH 0.4.0 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下，而不是装上去再炸宿主。
 - 插件激活硬依赖 `tools`、`systemPrompt` 与 `sessionProjections` 三个服务（0.2.2+/0.3 先 `await` 投影注册再用返回 handle 读取；0.2.0/0.2.1 的 `register()` 返回同步 disposer，状态改走 registry 级 `stateOf(session, key)` 兼容读取）；其余服务（`sessionController` / `sessionQuery` / `sessionPersistence` / `subagents` / `workspaceRegistry` / `agentPresets`）都是可选解析（`ctx.get()` 优先，取不到再回落到同名属性）。
-- 可选服务缺失时的降级行为：没有 `subagents` → 交接照常，文档里不出现子智能体小节；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用。
+- 可选服务缺失时的降级行为：没有 `subagents` → 交接照常，文档里不出现子智能体小节；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用；没有 `sessionController.selectModel` → “下个会话模型”照常能选，但新会话沿用继承到的模型，Host 日志留一行 warning；没有 `modelController` → 下拉框只列 Host 投影的清单或内置备用配对，并写明清单不全；没有 `settings`（或宿主不允许 bundle 写设置）→ 面板上的「自动交接」开关显示拒绝原因，改配置文件照常可用。
 - 唯一硬失败是 `sessionController`（`create` / `prompt`）：没有它就无法开新会话，工具会直接报错并说明“这个 DSH 版本还没被支持”，且在任何写盘之前失败，不会留下半份交接文档。
-- Client 半只硬依赖 `slots`；`conversation.composer.dock` 槽不存在时状态栏不显示，Host 侧交接仍然可用。
+- Client 半只硬依赖 `slots`；`conversation.composer.dock` 槽不存在时状态栏不显示，Host 侧交接仍然可用。`remote.settings`（写自动交接）与 `remote.models`（读模型清单）都是可选解析，缺了只影响对应控件的说明文字。
 - 报兼容问题时请附上 DSH 版本（桌面版看 `关于`，或读 `%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 里的 `desktopVersion`）和插件版本。
 
 ## 已验证
@@ -193,6 +236,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 如果记录的新会话已被删除，下一次 `session_handoff` 会通过会话列表的 `persisted` 标记（必要时回退到 `sessionPersistence.stat()` / `resolveAgent()`）判断它是否还能继续用；不能用时自动新建一个替换会话并写一份新交接文档，旧文档保留，后续读取按文件名取最新的一份。`forceNew: true` 可以跳过复用，强制新建。
 - 交接面板里可以选择“下个会话模式”（agent preset，本机默认提供 `standard` / `ptc` / `minimal` / `cordis`），默认继承当前会话模式。选择后发送的交接指令会带上 `agentPreset: "<id>"`，模型调用 `session_handoff` 时传入该参数，新会话就用这个模式启动；模式列表来自 Host 的 `agentPresets` 服务，读取失败或列表为空时面板不显示这一行，交接仍然可用。
 - 指定的 agent preset 不存在或已损坏时，创建新会话会失败；交接文档已经写好并保留，工具错误里带文档路径。
+- 可选参数 `projectName` 决定新会话在侧边栏显示的名字：传了就在建好新会话之后调用 `sessionController.rename` 改成它（宿主没有 `rename` 时跳过这一步，交接照常成功），发往新会话的续接提示第一行也跟着写成“你正在接手项目「…」的交接会话。”；不传时这一行的项目名按当前工作目录推断（工作目录在 `workspaces` 下就取那一层项目文件夹名，否则找 `summary` 里的“项目「…」”，再不行用目录名），但不会去改会话标题。
 - 创建新会话或发送续接提示失败时，工具返回错误并保留交接文档路径，方便重试。
 - 转录写入失败不会阻塞交接：文档照常生成，工具结果的 `transcriptPath` 为 `null`，Host 日志里有 warning。
 - 子智能体只快照交接那一刻的状态；打断是“发请求不等待”，旧子智能体可能还会跑完当前一步才停。新会话拿到的是任务与进度摘要，不是旧子会话本身；它必须用 `subagent` 重新派出，旧子智能体的完整日志仍可从侧边栏进入。
