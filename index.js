@@ -1196,9 +1196,10 @@ function buildHandoffMarkdown(options) {
 /**
  * Resolve the project name for the continuation prompt.
  *
- * The session cwd is often the workspace root (e.g. D:\_dev), not the actual
- * project folder. When the cwd is the workspace root, try to find the project
- * name from the summary content or fall back to the workspace root's own name.
+ * The session cwd is often the workspace root (e.g. the folder that holds all
+ * project checkouts), not the actual project folder. When the cwd is the
+ * workspace root, try to find the project name from the summary content or fall
+ * back to the workspace root's own name.
  */
 function projectNameOf(cwd, summary) {
   const name = basename(cwd)

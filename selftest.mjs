@@ -221,7 +221,7 @@ assert.ok(liveModelParam, 'model parameter offered with no configured roster')
 assert.deepEqual(liveModelParam.required, ['provider', 'model'])
 assert.equal(liveModelParam.additionalProperties, false)
 assert.match(liveModelParam.description, /provider\/model pair the panel offered/)
-assert.ok(!/local-0|qwen/.test(liveModelParam.description), 'nothing machine-specific in the schema')
+assert.ok(!/demo-local|demo-small|demo-big|demo-cloud/.test(liveModelParam.description), 'nothing machine-specific in the schema')
 // This fixture exposes neither modelController nor settings, so the panel has to
 // be told the truth: a fallback roster and the reason it is not a live catalog.
 assert.deepEqual(projection.wire.view(state).models, [
@@ -733,20 +733,20 @@ workspaces.pop()
     // the main fixture recorded for this same Session.
     handoffDir: join(temp, 'roster-handoffs'),
     handoffModels: [
-      { provider: 'local-0', model: 'qwen3.8', label: 'qwen3.8（本地）' },
-      { provider: 'local-0', model: 'qwen3.8' },
-      { provider: 'kimi-coding', model: ' k3-256k ' },
+      { provider: 'demo-local', model: 'demo-small', label: 'demo-small（demo）' },
+      { provider: 'demo-local', model: 'demo-small' },
+      { provider: 'demo-cloud', model: ' cloud-long ' },
       { provider: '', model: 'no-provider' },
       { model: 'missing-provider' },
-      { provider: 'siliconflow' },
-      'local-0/qwen4',
+      { provider: 'demo-unavailable' },
+      'demo-local/demo-big',
       null,
       0,
     ],
   })
   const normalized = [
-    { provider: 'local-0', model: 'qwen3.8' },
-    { provider: 'kimi-coding', model: 'k3-256k' },
+    { provider: 'demo-local', model: 'demo-small' },
+    { provider: 'demo-cloud', model: 'cloud-long' },
   ]
   assert.ok(rosterTool, 'roster variant registered the tool')
   assert.ok(rosterProjection, 'roster variant registered the projection')
@@ -754,8 +754,8 @@ workspaces.pop()
   // declared roster came from config, so it is the source the view reports.
   const rosterView = rosterProjection.wire.view(state)
   assert.deepEqual(rosterView.models, [
-    { provider: 'local-0', model: 'qwen3.8', label: 'local-0/qwen3.8' },
-    { provider: 'kimi-coding', model: 'k3-256k', label: 'kimi-coding/k3-256k' },
+    { provider: 'demo-local', model: 'demo-small', label: 'demo-local/demo-small' },
+    { provider: 'demo-cloud', model: 'cloud-long', label: 'demo-cloud/cloud-long' },
   ])
   assert.equal(rosterView.modelSource, 'config', 'a declared roster is reported as configured')
   // The model argument exists only because a roster was configured, and its
@@ -764,22 +764,22 @@ workspaces.pop()
   assert.ok(modelParam, 'model parameter offered when handoffModels is configured')
   assert.deepEqual(modelParam.required, ['provider', 'model'])
   assert.equal(modelParam.additionalProperties, false)
-  assert.match(modelParam.description, /local-0\/qwen3\.8/)
-  assert.match(modelParam.description, /kimi-coding\/k3-256k/)
+  assert.match(modelParam.description, /demo-local\/demo-small/)
+  assert.match(modelParam.description, /demo-cloud\/cloud-long/)
   // A configured model switches the fresh Session onto it.
   const rostered = await rosterTool.execute(
-    { summary: 'roster handoff', nextPrompt: 'roster handoff', model: { provider: 'local-0', model: 'qwen3.8' } },
+    { summary: 'roster handoff', nextPrompt: 'roster handoff', model: { provider: 'demo-local', model: 'demo-small' } },
     { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
   )
   assert.equal(rostered.status, 'created')
-  assert.deepEqual(modelSelections, [{ sessionId: 'roster-session-1', provider: 'local-0', model: 'qwen3.8' }])
+  assert.deepEqual(modelSelections, [{ sessionId: 'roster-session-1', provider: 'demo-local', model: 'demo-small' }])
   // A pair outside the roster is refused, and nothing is switched.
   await assert.rejects(
     () => rosterTool.execute(
       { summary: 'invented model', nextPrompt: 'invented model', model: { provider: 'openai', model: 'gpt-4o' } },
       { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
     ),
-    /model openai\/gpt-4o is not one of the configured handoffModels \(local-0\/qwen3\.8, kimi-coding\/k3-256k\)/,
+    /model openai\/gpt-4o is not one of the configured handoffModels \(demo-local\/demo-small, demo-cloud\/cloud-long\)/,
   )
   assert.equal(modelSelections.length, 1, 'the rejected call attempted no model switch')
 }
@@ -1024,10 +1024,10 @@ async function settle(predicate, reason) {
 {
   const catalog = {
     groups: [
-      { id: 'local-0', name: 'Local', models: [{ id: 'qwen3.8', name: 'qwen3.8' }, { id: '', name: 'ghost' }] },
-      { id: 'kimi-coding', name: 'Kimi', models: [{ id: 'k3-256k', name: 'k3 256k' }] },
+      { id: 'demo-local', name: 'Demo Local', models: [{ id: 'demo-small', name: 'demo-small' }, { id: '', name: 'ghost' }] },
+      { id: 'demo-cloud', name: 'Demo Cloud', models: [{ id: 'cloud-long', name: 'Cloud Long' }] },
     ],
-    failures: [{ id: 'siliconflow', message: 'registry offline' }],
+    failures: [{ id: 'demo-unavailable', message: 'registry offline' }],
   }
   const settingsValue = { ns: 'session-handoff', value: { autoHandoff: false }, revision: 7 }
   const live = liveCtx('live', {
@@ -1046,10 +1046,10 @@ async function settle(predicate, reason) {
   const liveView = () => live.projection.wire.view(state)
   await settle(() => liveView().modelSource === 'catalog', 'the catalog roster to reach the projection')
   assert.deepEqual(liveView().models, [
-    { provider: 'local-0', model: 'qwen3.8', label: 'Local · qwen3.8' },
-    { provider: 'kimi-coding', model: 'k3-256k', label: 'Kimi · k3 256k' },
+    { provider: 'demo-local', model: 'demo-small', label: 'Demo Local · demo-small' },
+    { provider: 'demo-cloud', model: 'cloud-long', label: 'Demo Cloud · Cloud Long' },
   ], 'the picker list is the catalog, labelled and with the empty ids dropped')
-  assert.deepEqual(liveView().modelFailures, [{ provider: 'siliconflow', message: 'registry offline' }], 'the unreadable provider is reported')
+  assert.deepEqual(liveView().modelFailures, [{ provider: 'demo-unavailable', message: 'registry offline' }], 'the unreadable provider is reported')
   await settle(() => liveView().autoHandoffSource === 'settings', 'the settings row to drive the switch')
   assert.equal(liveView().autoHandoff, false, 'the live setting outranks the config default')
   assert.match(policyOf(live), /never call `session_handoff` on your own/)
@@ -1067,11 +1067,11 @@ async function settle(predicate, reason) {
 
   // A pair the panel offered switches the fresh Session onto it.
   const picked = await live.tool.execute(
-    { summary: 'live handoff', nextPrompt: 'live handoff', model: { provider: 'kimi-coding', model: 'k3-256k' } },
+    { summary: 'live handoff', nextPrompt: 'live handoff', model: { provider: 'demo-cloud', model: 'cloud-long' } },
     liveExec('live-pick'),
   )
   assert.equal(picked.status, 'created')
-  assert.deepEqual(live.selections, [{ sessionId: 'live-session-1', provider: 'kimi-coding', model: 'k3-256k' }], 'the picked model reached the new Session')
+  assert.deepEqual(live.selections, [{ sessionId: 'live-session-1', provider: 'demo-cloud', model: 'cloud-long' }], 'the picked model reached the new Session')
   assert.deepEqual(live.prompts.map((request) => request.sessionId), ['live-session-1'], 'the continuation went to the new Session')
 
   // A pair the panel never showed is refused before any Session is made.

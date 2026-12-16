@@ -503,19 +503,19 @@ if (!JSON.stringify(emptyPickerRender).includes('读不到任何模型')) throw 
 // A catalog answer wins over the projected roster and names the provider
 // groups that could not be read.
 const catalogState = {
-  rows: [{ provider: 'local-0', model: 'qwen3.8', label: 'Local · qwen3.8' }],
-  problems: ['siliconflow'],
+  rows: [{ provider: 'demo-local', model: 'demo-small', label: 'Demo Local · demo-small' }],
+  problems: ['demo-unavailable'],
   error: undefined,
 }
 let catalogDraft
-stateQueue.push(true, false, '', 'local-0/qwen3.8', false, '', '', null, catalogState)
+stateQueue.push(true, false, '', 'demo-local/demo-small', false, '', '', null, catalogState)
 const catalogRender = render({ inputActions: { setDraft: (value) => { catalogDraft = value }, submit() {} } })
 const catalogText = JSON.stringify(catalogRender)
-if (!catalogText.includes('Local · qwen3.8')) throw new Error('the catalog label must reach the option')
+if (!catalogText.includes('Demo Local · demo-small')) throw new Error('the catalog label must reach the option')
 if (!catalogText.includes('清单来自 DSH 当前可用的模型')) throw new Error('the panel must say the list came from the catalog')
-if (!catalogText.includes('这些供应商没读到：siliconflow')) throw new Error('unreadable providers must be named')
+if (!catalogText.includes('这些供应商没读到：demo-unavailable')) throw new Error('unreadable providers must be named')
 findPrimary(catalogRender).props.onClick()
-if (typeof catalogDraft !== 'string' || !catalogDraft.includes('"provider": "local-0"')) {
+if (typeof catalogDraft !== 'string' || !catalogDraft.includes('"provider": "demo-local"')) {
   throw new Error(`the chosen model must reach the handoff draft: ${String(catalogDraft)}`)
 }
 
@@ -529,14 +529,14 @@ remoteServices.models = {
     return {
       ok: true,
       value: {
-        default: { provider: 'local-0', model: 'qwen3.8' },
-        routableProviders: ['local-0'],
+        default: { provider: 'demo-local', model: 'demo-small' },
+        routableProviders: ['demo-local'],
         groups: [{
-          id: 'local-0',
-          name: 'Local',
-          models: [{ id: 'qwen3.8', name: 'qwen3.8', reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' } }],
+          id: 'demo-local',
+          name: 'Demo Local',
+          models: [{ id: 'demo-small', name: 'demo-small', reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' } }],
         }],
-        failures: [{ id: 'siliconflow', name: 'SiliconFlow', message: 'registry offline' }],
+        failures: [{ id: 'demo-unavailable', name: 'Demo Unreachable', message: 'registry offline' }],
       },
     }
   },
@@ -549,10 +549,10 @@ if (catalogCalls === 0) throw new Error('the panel must read the model list thro
 const catalogResult = stateWrites.map((entry) => entry.next).reverse().find((value) => Array.isArray(value?.rows))
 if (catalogResult === undefined) throw new Error('the catalog answer must land in the panel state')
 const catalogRow = catalogResult.rows[0]
-if (catalogRow?.provider !== 'local-0' || catalogRow?.model !== 'qwen3.8' || catalogRow?.label !== 'Local · qwen3.8') {
+if (catalogRow?.provider !== 'demo-local' || catalogRow?.model !== 'demo-small' || catalogRow?.label !== 'Demo Local · demo-small') {
   throw new Error(`group/model ids and names must map onto roster rows: ${JSON.stringify(catalogResult.rows)}`)
 }
-if ((catalogResult.problems ?? []).join(',') !== 'siliconflow') {
+if ((catalogResult.problems ?? []).join(',') !== 'demo-unavailable') {
   throw new Error(`unreadable providers in the payload must be kept: ${JSON.stringify(catalogResult.problems)}`)
 }
 
@@ -562,9 +562,9 @@ remoteServices.models = {
   catalog: async () => ({
     ok: true,
     value: {
-      default: { provider: 'local-0', model: 'qwen3.8' },
-      routableProviders: ['local-0'],
-      groups: [{ id: 'local-0', name: 'Local', models: [{ id: 'qwen3.8', name: 'qwen3.8' }] }],
+      default: { provider: 'demo-local', model: 'demo-small' },
+      routableProviders: ['demo-local'],
+      groups: [{ id: 'demo-local', name: 'Demo Local', models: [{ id: 'demo-small', name: 'demo-small' }] }],
       failures: [],
     },
     data: {
@@ -581,7 +581,7 @@ render({})
 await settle()
 const decoyResult = stateWrites.map((entry) => entry.next).reverse().find((value) => Array.isArray(value?.rows))
 if (decoyResult === undefined) throw new Error('the decoy-scenario catalog must land in the panel state')
-if (decoyResult.rows.length !== 1 || decoyResult.rows[0].provider !== 'local-0' || decoyResult.rows[0].model !== 'qwen3.8') {
+if (decoyResult.rows.length !== 1 || decoyResult.rows[0].provider !== 'demo-local' || decoyResult.rows[0].model !== 'demo-small') {
   throw new Error(`rows must come from the envelope's \`value\`, not the decoy \`data\`: ${JSON.stringify(decoyResult.rows)}`)
 }
 
