@@ -1062,6 +1062,42 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
   }
 }
 
+/**
+ * Read the model selection the fresh Session should inherit. The live Agent
+ * model is authoritative because it includes a pending selection that no
+ * request has used yet; the last request header is the fallback for a Host
+ * whose Agent object exposes no model facet. Either may be absent, and an
+ * entry missing provider or model is treated as absent rather than guessed.
+ * @param session - the old Session being handed off.
+ * @param agent - the initiating Agent, when the Host resolved one.
+ * @returns the normalized selection, or undefined when nothing is knowable.
+ */
+function inheritedModelSelection(session, agent) {
+  const current = agent?.model?.current?.()
+  if (typeof current?.provider === 'string' && current.provider !== ''
+    && typeof current?.model === 'string' && current.model !== '') {
+    return {
+      provider: current.provider,
+      model: current.model,
+      ...(typeof current.reasoningEffort === 'string' && current.reasoningEffort !== ''
+        ? { reasoningEffort: current.reasoningEffort }
+        : {}),
+    }
+  }
+  const config = session?.requestHeader?.()?.config
+  if (typeof config?.provider === 'string' && config.provider !== ''
+    && typeof config?.model === 'string' && config.model !== '') {
+    return {
+      provider: config.provider,
+      model: config.model,
+      ...(typeof config.reasoningEffort === 'string' && config.reasoningEffort !== ''
+        ? { reasoningEffort: config.reasoningEffort }
+        : {}),
+    }
+  }
+  return undefined
+}
+
 /** Perform the handoff: document, fresh Session, continuation prompt. */
 async function performHandoff(options) {
   const { ctx, config, session, args, exec, getPressureState } = options
@@ -1216,6 +1252,27 @@ async function performHandoff(options) {
     ctx.logger?.warn?.(`session_handoff could not record the new Session id in the handoff document: ${String(error)}`)
   }
 
+  // Inherit the old Session's model so the continuation does not silently fall
+  // back to whatever the global default happens to be at this moment. The
+  // official selectModel path validates the route; an unroutable or missing
+  // model only costs the inheritance, never the handoff itself.
+  const initiatingAgent = exec.agent ?? serviceOf(ctx, 'agents')?.currentInitiator?.()
+  const inherited = inheritedModelSelection(session, initiatingAgent)
+  let modelInherited = false
+  if (inherited !== undefined && typeof sessionController.selectModel === 'function') {
+    try {
+      await sessionController.selectModel({
+        sessionId: created.sessionId,
+        provider: inherited.provider,
+        model: inherited.model,
+        ...(inherited.reasoningEffort === undefined ? {} : { reasoningEffort: inherited.reasoningEffort }),
+      })
+      modelInherited = true
+    } catch (error) {
+      ctx.logger?.warn?.(`session_handoff: the fresh Session could not inherit ${inherited.provider}/${inherited.model} (${String(error)}); it will use the profile default`)
+    }
+  }
+
   const continuation = buildContinuationPrompt({
     handoffPath,
     summary: normalized.summary,
@@ -1244,6 +1301,7 @@ async function performHandoff(options) {
     'Handoff complete. A fresh Session is running.',
     `- New Session: ${created.sessionId}`,
     ...(presetDropped ? [`- Preset: ${preset} is not available in this profile, so the new Session uses the default preset`] : []),
+    ...(modelInherited ? [`- Model: inherited ${inherited.provider}/${inherited.model}`] : []),
     ...(attachNote ? [attachNote] : []),
     ...(recordedId !== undefined && previousTarget?.durable === false ? [`- Replaced: ${recordedId} (${previousTarget.reason})`] : []),
     `- Handoff document: ${handoffPath}`,
