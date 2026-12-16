@@ -12,6 +12,9 @@ let tool
 let pressureContext
 let policySection
 let concluded = false
+// Every ctx.logger.warn the main fixture hears, so a test can assert that a
+// degraded path warns instead of failing hard.
+const warnings = []
 let createdRequest
 let promptedRequest
 // Two independent facts, exactly like the Host: an Agent can stay attached to
@@ -106,7 +109,7 @@ const ctx = {
     cleanup.push(disposer)
     return disposer
   },
-  logger: { warn() {} },
+  logger: { warn(line) { warnings.push(String(line)) } },
   sessionProjections: {
     register(definition) {
       projection = definition
@@ -210,6 +213,29 @@ assert.ok(tool, 'tool registered')
 assert.ok(policySection, 'policy section registered')
 assert.ok(pressureContext, 'pressure context registered')
 assert.equal(tool.name, 'session_handoff')
+// The model argument is offered even with no configured roster: the roster now
+// comes from the live model catalog, so the schema states the contract instead of
+// enumerating pairs it cannot see yet.
+const liveModelParam = tool.parameters.properties.model
+assert.ok(liveModelParam, 'model parameter offered with no configured roster')
+assert.deepEqual(liveModelParam.required, ['provider', 'model'])
+assert.equal(liveModelParam.additionalProperties, false)
+assert.match(liveModelParam.description, /provider\/model pair the panel offered/)
+assert.ok(!/local-0|qwen/.test(liveModelParam.description), 'nothing machine-specific in the schema')
+// This fixture exposes neither modelController nor settings, so the panel has to
+// be told the truth: a fallback roster and the reason it is not a live catalog.
+assert.deepEqual(projection.wire.view(state).models, [
+  { provider: 'deepseek', model: 'deepseek-chat', label: 'deepseek/deepseek-chat' },
+], 'the fallback roster is shown when no catalog is reachable')
+assert.equal(projection.wire.view(state).modelSource, 'fallback')
+assert.match(
+  JSON.stringify(projection.wire.view(state).modelFailures),
+  /this DSH build exposes no model catalog/,
+  'the panel is told where the rows came from',
+)
+assert.equal(projection.wire.view(state).autoHandoff, true, 'no live value yet: the activation value stands')
+assert.equal(projection.wire.view(state).autoHandoffSource, 'config')
+assert.match(projection.wire.view(state).autoHandoffError, /no settings service/)
 assert.ok(tool.output.schema.properties.transcriptPath, 'output schema declares transcriptPath')
 assert.ok(tool.output.schema.required.includes('transcriptPath'), 'output schema requires transcriptPath')
 assert.ok(tool.output.schema.properties.subagents, 'output schema declares subagents')
@@ -258,7 +284,10 @@ assert.match(pressure, /level: recommended/)
 assert.match(pressure, /handoff: recommended/)
 assert.match(pressure, /cache_read="98%"/)
 
-const policy = policySection.text
+// A policy section may be a factory; the plugin uses one so the wording follows
+// the live autoHandoff value. Read it through whichever shape the Host accepted.
+const policyText = () => (typeof policySection.text === 'function' ? policySection.text({}) : policySection.text)
+const policy = policyText()
 assert.match(policy, /session_handoff/)
 assert.match(policy, /recommended at turn 20/)
 
@@ -581,6 +610,524 @@ workspaces.pop()
   assert.match(legacyText, /turn="22"/)
   assert.match(legacyText, /step="677"/)
   assert.ok(registryReads > 0, 'legacy registry stateOf was read')
+}
+
+// Configuration variant: autoHandoff: false keeps the pressure hint but tells
+// the model never to start a handoff on its own.
+{
+  let variantPressure
+  let variantPolicy
+  const variant = {
+    effect(setup) {
+      const disposer = setup()
+      cleanup.push(disposer)
+      return disposer
+    },
+    logger: { warn() {} },
+    get() {
+      throw new Error('unknown service')
+    },
+    sessionProjections: {
+      register() {
+        return Promise.resolve({
+          stateOf() {
+            return state
+          },
+          readerFor() {
+            return () => state
+          },
+          async dispose() {},
+        })
+      },
+    },
+    systemPrompt: {
+      section(section) {
+        variantPolicy = section
+        return () => {}
+      },
+      context(context) {
+        variantPressure = context
+        return () => {}
+      },
+    },
+    tools: {
+      register() {
+        return () => {}
+      },
+    },
+  }
+  await apply(variant, { autoHandoff: false })
+  assert.ok(variantPressure, 'variant pressure context registered')
+  const variantText = variantPressure.text({ agent: { session } })
+  assert.match(variantText, /automatic handoff is disabled/)
+  assert.ok(!/handoff: recommended/.test(variantText), 'no automatic handoff instruction')
+  assert.ok(variantPolicy, 'variant policy section registered')
+  const variantPolicyText = typeof variantPolicy.text === 'function' ? variantPolicy.text({}) : variantPolicy.text
+  assert.match(variantPolicyText, /never call `session_handoff` on your own/)
+}
+
+// Configuration variant: handoffModels drives the projection roster, the tool
+// schema, and the model argument. Garbage rows are dropped instead of half-accepted,
+// and a model the operator did not declare is refused before any Session is made.
+{
+  let rosterTool
+  let rosterProjection
+  const rosterWarnings = []
+  const modelSelections = []
+  const roster = {
+    effect(setup) {
+      const disposer = setup()
+      cleanup.push(disposer)
+      return disposer
+    },
+    logger: { warn(line) { rosterWarnings.push(String(line)) } },
+    sessionProjections: {
+      register(definition) {
+        rosterProjection = definition
+        return Promise.resolve({
+          stateOf() {
+            return state
+          },
+          readerFor() {
+            return () => state
+          },
+          async dispose() {},
+        })
+      },
+    },
+    systemPrompt: {
+      section() { return () => {} },
+      context() { return () => {} },
+    },
+    tools: {
+      register(definition) {
+        rosterTool = definition
+        return () => {}
+      },
+    },
+    agents: { currentInitiator: () => undefined },
+    sessionController: {
+      async create() {
+        return { sessionId: 'roster-session-1' }
+      },
+      async prompt() {
+        return { accepted: true }
+      },
+      async selectModel(request) {
+        modelSelections.push(request)
+        return { accepted: true }
+      },
+    },
+    get(name) {
+      if (name === 'sessionProjections') return this.sessionProjections
+      if (name === 'systemPrompt') return this.systemPrompt
+      if (name === 'tools') return this.tools
+      if (name === 'agents') return this.agents
+      if (name === 'sessionController') return this.sessionController
+      return undefined
+    },
+  }
+  await apply(roster, {
+    // A directory of its own: the plugin recovers earlier handoffs by scanning
+    // the handoff directory, and the default directory still holds the handoff
+    // the main fixture recorded for this same Session.
+    handoffDir: join(temp, 'roster-handoffs'),
+    handoffModels: [
+      { provider: 'local-0', model: 'qwen3.8', label: 'qwen3.8（本地）' },
+      { provider: 'local-0', model: 'qwen3.8' },
+      { provider: 'kimi-coding', model: ' k3-256k ' },
+      { provider: '', model: 'no-provider' },
+      { model: 'missing-provider' },
+      { provider: 'siliconflow' },
+      'local-0/qwen4',
+      null,
+      0,
+    ],
+  })
+  const normalized = [
+    { provider: 'local-0', model: 'qwen3.8' },
+    { provider: 'kimi-coding', model: 'k3-256k' },
+  ]
+  assert.ok(rosterTool, 'roster variant registered the tool')
+  assert.ok(rosterProjection, 'roster variant registered the projection')
+  // The projection exposes the normalized pairs, labelled for the picker. The
+  // declared roster came from config, so it is the source the view reports.
+  const rosterView = rosterProjection.wire.view(state)
+  assert.deepEqual(rosterView.models, [
+    { provider: 'local-0', model: 'qwen3.8', label: 'local-0/qwen3.8' },
+    { provider: 'kimi-coding', model: 'k3-256k', label: 'kimi-coding/k3-256k' },
+  ])
+  assert.equal(rosterView.modelSource, 'config', 'a declared roster is reported as configured')
+  // The model argument exists only because a roster was configured, and its
+  // description names the allowed pairs.
+  const modelParam = rosterTool.parameters.properties.model
+  assert.ok(modelParam, 'model parameter offered when handoffModels is configured')
+  assert.deepEqual(modelParam.required, ['provider', 'model'])
+  assert.equal(modelParam.additionalProperties, false)
+  assert.match(modelParam.description, /local-0\/qwen3\.8/)
+  assert.match(modelParam.description, /kimi-coding\/k3-256k/)
+  // A configured model switches the fresh Session onto it.
+  const rostered = await rosterTool.execute(
+    { summary: 'roster handoff', nextPrompt: 'roster handoff', model: { provider: 'local-0', model: 'qwen3.8' } },
+    { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+  )
+  assert.equal(rostered.status, 'created')
+  assert.deepEqual(modelSelections, [{ sessionId: 'roster-session-1', provider: 'local-0', model: 'qwen3.8' }])
+  // A pair outside the roster is refused, and nothing is switched.
+  await assert.rejects(
+    () => rosterTool.execute(
+      { summary: 'invented model', nextPrompt: 'invented model', model: { provider: 'openai', model: 'gpt-4o' } },
+      { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+    ),
+    /model openai\/gpt-4o is not one of the configured handoffModels \(local-0\/qwen3\.8, kimi-coding\/k3-256k\)/,
+  )
+  assert.equal(modelSelections.length, 1, 'the rejected call attempted no model switch')
+}
+
+// Feature variant: the project name. A projectName argument names the fresh
+// Session (through sessionController.rename) and leads the continuation prompt;
+// without it the name is derived from the folder layout or from the summary, and
+// the Host is never asked to rename a Session the user did not name.
+{
+  let nameTool
+  const nameCreates = []
+  const namePrompts = []
+  const nameRenames = []
+  const nameWarnings = []
+  // A top-level Session whose cwd is whatever the case needs; the header carries
+  // no parent, so the tool accepts it like any other handoff source.
+  const named = (id, cwd) => ({
+    id,
+    header: { version: 1, createdAt: 1, cwd, isSeeded: false },
+    snapshotEvents() {
+      return []
+    },
+  })
+  const execFor = (source) => ({
+    agent: { session: source },
+    signal: new AbortController().signal,
+    concludeTurn() {},
+  })
+  const nameVariant = {
+    effect(setup) {
+      const disposer = setup()
+      cleanup.push(disposer)
+      return disposer
+    },
+    logger: { warn(line) { nameWarnings.push(String(line)) } },
+    sessionProjections: {
+      register() {
+        return Promise.resolve({
+          stateOf() {
+            return state
+          },
+          readerFor() {
+            return () => state
+          },
+          async dispose() {},
+        })
+      },
+    },
+    systemPrompt: {
+      section() { return () => {} },
+      context() { return () => {} },
+    },
+    tools: {
+      register(definition) {
+        nameTool = definition
+        return () => {}
+      },
+    },
+    agents: { currentInitiator: () => undefined },
+    sessionController: {
+      async create(request) {
+        nameCreates.push(request)
+        return { sessionId: 'named-session-1' }
+      },
+      async prompt(request) {
+        namePrompts.push(request)
+        return { accepted: true }
+      },
+      async rename(request) {
+        nameRenames.push(request)
+        return { accepted: true }
+      },
+    },
+    get(name) {
+      if (name === 'sessionProjections') return this.sessionProjections
+      if (name === 'systemPrompt') return this.systemPrompt
+      if (name === 'tools') return this.tools
+      if (name === 'agents') return this.agents
+      if (name === 'sessionController') return this.sessionController
+      return undefined
+    },
+  }
+  await apply(nameVariant, {
+    // A directory of its own: the plugin recovers earlier handoffs by scanning
+    // the handoff directory, and the default directory still holds the handoffs
+    // the main fixture recorded.
+    handoffDir: join(temp, 'project-name-handoffs'),
+  })
+  assert.ok(nameTool, 'project-name variant registered the tool')
+  const firstLine = (request) => String(request.content[0].text).split('\n')[0]
+
+  // A Session working in a project folder under a `workspaces` root is named by
+  // that folder, and no rename is requested: the name only informs the prompt.
+  const projectCwd = join(temp, 'workspaces', 'gatenet-v3')
+  const fromFolder = await nameTool.execute(
+    { summary: 'v3 的进度已经落库，待办见文档', nextPrompt: 'continue the v3 work' },
+    execFor(named('named-folder-1', projectCwd)),
+  )
+  assert.equal(fromFolder.status, 'created')
+  assert.equal(namePrompts.length, 1, 'the continuation prompt was sent')
+  assert.equal(firstLine(namePrompts[0]), '你正在接手项目「gatenet-v3」的交接会话。')
+  assert.equal(namePrompts[0].sessionId, 'named-session-1')
+  assert.deepEqual(nameCreates[0], { cwd: projectCwd }, 'the fresh Session keeps the project cwd')
+  assert.deepEqual(nameRenames, [], 'no rename without a projectName argument')
+
+  // When the folder says nothing about the project, the summary names it instead.
+  await nameTool.execute(
+    { summary: '接着做项目「密钥本」的轮换流程', nextPrompt: 'continue the vault work' },
+    execFor(named('named-summary-1', temp)),
+  )
+  assert.equal(firstLine(namePrompts[1]), '你正在接手项目「密钥本」的交接会话。')
+  assert.deepEqual(nameRenames, [], 'a derived name never renames the Session')
+
+  // A projectName argument wins over any derivation, is trimmed, and renames the
+  // Session the Host just created - here a cwd whose own name is unusable.
+  const explicit = await nameTool.execute(
+    { summary: 'explicit handoff', nextPrompt: 'continue', projectName: '  密钥本 ' },
+    execFor(named('named-explicit-1', join(temp, 'workspaces'))),
+  )
+  assert.equal(explicit.status, 'created')
+  assert.equal(firstLine(namePrompts[2]), '你正在接手项目「密钥本」的交接会话。')
+  assert.deepEqual(nameRenames, [{ sessionId: 'named-session-1', title: '密钥本' }], 'the trimmed name renames the new Session')
+  assert.deepEqual(nameWarnings, [], 'the rename needed no warning')
+
+  // A DSH build without sessionController.rename still hands off: the prompt
+  // keeps the name, the title is simply left as the Host made it.
+  delete nameVariant.sessionController.rename
+  const namelessHost = await nameTool.execute(
+    { summary: 'rename-less handoff', nextPrompt: 'continue', projectName: 'gatenet-v3' },
+    execFor(named('named-noname-1', join(temp, 'workspaces', 'gatenet-v3'))),
+  )
+  assert.equal(namelessHost.status, 'created')
+  assert.equal(nameRenames.length, 1, 'nothing was renamed on a build without rename')
+  assert.equal(firstLine(namePrompts[3]), '你正在接手项目「gatenet-v3」的交接会话。')
+  assert.deepEqual(nameWarnings, [], 'a missing rename service is not worth a warning')
+}
+
+// Shared fixture for the live-source variants: a Host that looks like the one the
+// panel talks to (a model catalog plus a settings row) and the Session services a
+// handoff needs. `services[name]` is what `serviceOf` finds, so a variant without
+// a key exercises the absent-service path.
+function liveCtx(label, services) {
+  const ctx = {
+    effect(setup) {
+      const disposer = setup()
+      cleanup.push(disposer)
+      return disposer
+    },
+    logger: { warn(line) { ctx.warnings.push(String(line)) } },
+    sessionProjections: {
+      register(definition) {
+        ctx.projection = definition
+        return Promise.resolve({
+          stateOf() {
+            return state
+          },
+          readerFor() {
+            return () => state
+          },
+          async dispose() {},
+        })
+      },
+    },
+    systemPrompt: {
+      section(section) {
+        ctx.policy = section
+        return () => {}
+      },
+      context(context) {
+        ctx.pressure = context
+        return () => {}
+      },
+    },
+    tools: {
+      register(definition) {
+        ctx.tool = definition
+        return () => {}
+      },
+    },
+    agents: { currentInitiator: () => undefined },
+    sessionController: {
+      async create() {
+        return { sessionId: `${label}-session-1` }
+      },
+      async prompt(request) {
+        ctx.prompts.push(request)
+        return { accepted: true }
+      },
+      async selectModel(request) {
+        ctx.selections.push(request)
+        return { accepted: true }
+      },
+    },
+    projection: undefined,
+    policy: undefined,
+    pressure: undefined,
+    tool: undefined,
+    warnings: [],
+    prompts: [],
+    selections: [],
+    get(name) {
+      if (name === 'sessionProjections') return ctx.sessionProjections
+      if (name === 'systemPrompt') return ctx.systemPrompt
+      if (name === 'tools') return ctx.tools
+      if (name === 'agents') return ctx.agents
+      if (name === 'sessionController') return ctx.sessionController
+      return services[name]
+    },
+  }
+  return ctx
+}
+
+const liveExec = (id) => ({
+  agent: {
+    session: {
+      id,
+      header: { version: 1, createdAt: 1, cwd: temp, isSeeded: false },
+      snapshotEvents() {
+        return []
+      },
+    },
+  },
+  signal: new AbortController().signal,
+  concludeTurn() {},
+})
+
+const policyOf = (ctx) => (typeof ctx.policy?.text === 'function' ? ctx.policy.text({}) : ctx.policy?.text)
+
+/** Wait for an async refresh to land; the reads themselves are synchronous. */
+async function settle(predicate, reason) {
+  const deadline = Date.now() + 3000
+  for (;;) {
+    if (await predicate()) return true
+    if (Date.now() >= deadline) throw new Error(`selftest: timed out waiting for ${reason}`)
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+}
+
+// Variant: the live sources. The picker list comes from the Host model catalog and
+// the switch state from the settings row, so a flip the user makes is followed
+// without reloading the plugin; the tool only accepts a pair the panel offered.
+{
+  const catalog = {
+    groups: [
+      { id: 'local-0', name: 'Local', models: [{ id: 'qwen3.8', name: 'qwen3.8' }, { id: '', name: 'ghost' }] },
+      { id: 'kimi-coding', name: 'Kimi', models: [{ id: 'k3-256k', name: 'k3 256k' }] },
+    ],
+    failures: [{ id: 'siliconflow', message: 'registry offline' }],
+  }
+  const settingsValue = { ns: 'session-handoff', value: { autoHandoff: false }, revision: 7 }
+  const live = liveCtx('live', {
+    modelController: {
+      async catalog() {
+        return catalog
+      },
+    },
+    settings: {
+      async describe() {
+        return [settingsValue]
+      },
+    },
+  })
+  await apply(live, { handoffDir: join(temp, 'live-handoffs') })
+  const liveView = () => live.projection.wire.view(state)
+  await settle(() => liveView().modelSource === 'catalog', 'the catalog roster to reach the projection')
+  assert.deepEqual(liveView().models, [
+    { provider: 'local-0', model: 'qwen3.8', label: 'Local · qwen3.8' },
+    { provider: 'kimi-coding', model: 'k3-256k', label: 'Kimi · k3 256k' },
+  ], 'the picker list is the catalog, labelled and with the empty ids dropped')
+  assert.deepEqual(liveView().modelFailures, [{ provider: 'siliconflow', message: 'registry offline' }], 'the unreadable provider is reported')
+  await settle(() => liveView().autoHandoffSource === 'settings', 'the settings row to drive the switch')
+  assert.equal(liveView().autoHandoff, false, 'the live setting outranks the config default')
+  assert.match(policyOf(live), /never call `session_handoff` on your own/)
+  assert.ok(!/Current thresholds/.test(policyOf(live)), 'no thresholds are quoted while the switch is off')
+
+  // Flipping the setting is enough - no reload, no re-apply. The pressure block is
+  // what kicks the throttled re-read, and the policy wording follows it.
+  settingsValue.value = { autoHandoff: true }
+  settingsValue.revision = 8
+  await new Promise((resolve) => setTimeout(resolve, 1700))
+  live.pressure.text({ agent: { session } })
+  await settle(() => liveView().autoHandoff === true, 'the flipped setting to be picked up without a reload')
+  assert.match(policyOf(live), /Current thresholds/)
+  assert.ok(!/never call `session_handoff` on your own/.test(policyOf(live)), 'the ban is lifted once the switch is on')
+
+  // A pair the panel offered switches the fresh Session onto it.
+  const picked = await live.tool.execute(
+    { summary: 'live handoff', nextPrompt: 'live handoff', model: { provider: 'kimi-coding', model: 'k3-256k' } },
+    liveExec('live-pick'),
+  )
+  assert.equal(picked.status, 'created')
+  assert.deepEqual(live.selections, [{ sessionId: 'live-session-1', provider: 'kimi-coding', model: 'k3-256k' }], 'the picked model reached the new Session')
+  assert.deepEqual(live.prompts.map((request) => request.sessionId), ['live-session-1'], 'the continuation went to the new Session')
+
+  // A pair the panel never showed is refused before any Session is made.
+  await assert.rejects(
+    () => live.tool.execute(
+      { summary: 'invented model', nextPrompt: 'invented model', model: { provider: 'openai', model: 'gpt-4o' } },
+      liveExec('live-invent'),
+    ),
+    /model openai\/gpt-4o is not in the model list the panel offered/,
+  )
+  assert.equal(live.selections.length, 1, 'the refused call attempted no model switch')
+  assert.equal(live.prompts.length, 1, 'the refused call created no continuation')
+}
+
+// Variant: no readable model list and no settings service. The panel still gets a
+// list (the built-in pair) with the reason attached, the switch says it is only the
+// configured value, and a model the plugin cannot confirm is applied with a warning
+// instead of failing the handoff the user asked for.
+{
+  const blind = liveCtx('blind', {
+    modelController: {
+      async catalog() {
+        throw new Error('catalog exploded')
+      },
+    },
+  })
+  await apply(blind, { handoffDir: join(temp, 'blind-handoffs') })
+  const blindView = () => blind.projection.wire.view(state)
+  await settle(() => blindView().modelSource === 'fallback', 'the fallback roster to reach the projection')
+  assert.deepEqual(blindView().models, [{ provider: 'deepseek', model: 'deepseek-chat', label: 'deepseek/deepseek-chat' }], 'a fallback list is always offered')
+  assert.match(JSON.stringify(blindView().modelFailures), /catalog exploded/, 'the reason the list is a fallback is shown')
+  assert.equal(blindView().autoHandoffSource, 'config')
+  assert.match(blindView().autoHandoffError, /this DSH build exposes no settings service/)
+  const applied = await blind.tool.execute(
+    { summary: 'blind handoff', nextPrompt: 'blind handoff', model: { provider: 'whoever', model: 'whatever' } },
+    liveExec('blind-pick'),
+  )
+  assert.equal(applied.status, 'created', 'an unverifiable model does not abort the handoff')
+  assert.deepEqual(blind.selections, [{ sessionId: 'blind-session-1', provider: 'whoever', model: 'whatever' }], 'the unconfirmed pair was still applied')
+  assert.ok(blind.warnings.some((line) => /applying it anyway because the catalog could not be confirmed/.test(line)), 'the unconfirmed model is warned about')
+}
+
+// Variant: the volatile config ref. When the Host hands over the live config value
+// (which is what a volatile field does), the plugin reads it per call - no settings
+// service, no polling, and a flip is visible on the very next read.
+{
+  let refValue = false
+  const volatileCtx = liveCtx('volatile', {})
+  await apply(volatileCtx, { handoffDir: join(temp, 'volatile-handoffs'), autoHandoff: { get: () => refValue } })
+  const volatileView = () => volatileCtx.projection.wire.view(state)
+  assert.equal(volatileView().autoHandoff, false, 'the ref answers at once')
+  assert.equal(volatileView().autoHandoffSource, 'volatile', 'the live config ref outranks the settings mirror')
+  assert.match(policyOf(volatileCtx), /never call `session_handoff` on your own/)
+  refValue = true
+  assert.equal(volatileView().autoHandoff, true, 'the flip is visible on the next read')
+  assert.match(policyOf(volatileCtx), /Current thresholds/)
 }
 
 for (const dispose of cleanup.reverse()) dispose?.()

@@ -216,7 +216,7 @@ if (collapsedBar.props.style.color.includes('label-secondary')) {
 
 // Expanded popover (force every useState call: open=true, sent=false, preset=ptc).
 let draft
-stateQueue.push(true, false, 'ptc')
+stateQueue.push(true, false, 'ptc', '')
 const expanded = render({ inputActions: { setDraft: (value) => { draft = value }, submit() {} } })
 const expandedText = JSON.stringify(expanded)
 if (!expandedText.includes('dsh-handoff-pop')) throw new Error('expanded render missing popover')
@@ -247,7 +247,7 @@ if (typeof draft !== 'string' || !draft.includes('agentPreset: "ptc"')) {
 const PROMPT_KEY = 'dsh-handoff-session.handoffPrompt'
 store.set(PROMPT_KEY, '自定义：等级 {level}，上下文 {pct}，第 {turn} 轮第 {step} 步')
 let customDraft
-stateQueue.push(true, false, '')
+stateQueue.push(true, false, '', '')
 const customExpanded = render({ inputActions: { setDraft: (value) => { customDraft = value }, submit() {} } })
 findPrimary(customExpanded).props.onClick()
 if (typeof customDraft !== 'string' || !customDraft.startsWith('自定义：等级 建议交接，上下文 62%，第 21 轮第 520 步')) {
@@ -257,7 +257,7 @@ store.delete(PROMPT_KEY)
 
 // Without a saved edit the Host config wording is used, still with placeholders.
 let configDraft
-stateQueue.push(true, false, '')
+stateQueue.push(true, false, '', '')
 const configExpanded = render({
   useProjection: () => ({ ...view, handoffPrompt: 'CFG {pct} / {turn}' }),
   inputActions: { setDraft: (value) => { configDraft = value }, submit() {} },
@@ -268,7 +268,7 @@ if (typeof configDraft !== 'string' || !configDraft.startsWith('CFG 62% / 21')) 
 }
 
 // The editor renders a textarea, and Save writes the wording to this device.
-stateQueue.push(true, false, '', true, '保存我 {level}')
+stateQueue.push(true, false, '', '', true, '保存我 {level}')
 const editingRender = render({})
 const editingText = JSON.stringify(editingRender)
 if (!editingText.includes('dsh-handoff-prompt-input')) throw new Error('prompt editor missing textarea')
@@ -297,5 +297,117 @@ if (!JSON.stringify(succeeded).includes('dsh-handoff-root')) throw new Error('su
 // No projection yet.
 const waiting = render({ useProjection: () => undefined })
 if (!JSON.stringify(waiting).includes('dsh-handoff-bar-muted')) throw new Error('waiting render failed')
+
+function walk(node, visit) {
+  if (node === null || typeof node !== 'object') return
+  visit(node)
+  const children = node.props?.children ?? node.children
+  for (const child of Array.isArray(children) ? children : [children]) walk(child, visit)
+}
+
+function findByRole(node, role) {
+  let found
+  walk(node, (item) => {
+    if (found === undefined && item.props?.role === role) found = item
+  })
+  return found
+}
+
+function findByClass(node, className) {
+  const found = []
+  walk(node, (item) => {
+    if (typeof item.props?.className === 'string' && item.props.className.split(' ').includes(className)) found.push(item)
+  })
+  return found
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+// The switch reaches the Host through the optional `remote.settings` service,
+// looked up through the same side-channel the component factory uses. Its state
+// comes from the settings row it reads (here false, while the projection default
+// would be true), and a click writes the same row the settings page edits.
+const settingsCalls = []
+const settingsStub = {
+  describe: async () => ({ namespaces: [{ ns: 'session-handoff', value: { autoHandoff: false }, revision: 7 }] }),
+  mutate: async (ns, patch, revision) => {
+    settingsCalls.push({ ns, patch, revision })
+  },
+}
+ctx['remote.settings'] = settingsStub
+stateQueue.push(true, false, '', '', false, '', '', { value: false, revision: 7 }, null)
+const switchRender = render({})
+const switchButton = findByRole(switchRender, 'switch')
+if (switchButton === undefined) throw new Error('panel missing the auto-handoff switch')
+if (switchButton.props['aria-checked'] !== 'false') {
+  throw new Error('the switch must show the value read from the settings row, not the projection default')
+}
+if (!JSON.stringify(switchRender).includes('当前值读自 DSH 设置')) {
+  throw new Error('the panel must say where the displayed value came from')
+}
+switchButton.props.onClick()
+await settle()
+if (settingsCalls.length !== 1) throw new Error(`the switch must write exactly once, got ${settingsCalls.length}`)
+const write = settingsCalls[0]
+if (write.ns !== 'session-handoff') throw new Error(`settings namespace must be the profile entry id: ${String(write.ns)}`)
+if (write.revision !== 7) throw new Error('the write must carry the revision it read')
+const writeOp = Array.isArray(write.patch) ? write.patch[0] : undefined
+if (writeOp?.op !== 'set' || (writeOp.path ?? []).join('/') !== 'autoHandoff' || writeOp.value !== true) {
+  throw new Error(`unexpected settings patch: ${JSON.stringify(write.patch)}`)
+}
+
+// A stale revision is retried once against a freshly read revision.
+let conflictAttempts = 0
+const conflictStub = {
+  describe: async () => ({ namespaces: [{ ns: 'session-handoff', value: { autoHandoff: true }, revision: 11 }] }),
+  mutate: async (ns, patch, revision) => {
+    conflictAttempts += 1
+    settingsCalls.push({ ns, patch, revision })
+    if (conflictAttempts === 1) throw new Error('settings/conflict: stale revision')
+  },
+}
+stateQueue.push(true, false, '', '', false, '', '', { value: true, revision: 7 }, null)
+ctx['remote.settings'] = conflictStub
+const conflictSwitch = findByRole(render({}), 'switch')
+conflictSwitch.props.onClick()
+await settle()
+await settle()
+if (settingsCalls.length !== 3) throw new Error(`a conflict must be retried once, got ${settingsCalls.length} writes`)
+if (settingsCalls[1].revision !== 7 || settingsCalls[2].revision !== 11) {
+  throw new Error('the retry must re-read the revision instead of replaying the stale one')
+}
+
+// A failed read is shown to the user instead of being swallowed.
+stateQueue.push(true, false, '', '', false, '', '', { value: null, error: 'settings service exploded' }, null)
+const brokenRead = JSON.stringify(render({}))
+if (!brokenRead.includes('settings service exploded')) throw new Error('a settings read failure must be surfaced')
+
+// The model picker is always there. With no roster and no catalog answer it
+// says so and offers only the inherit option, instead of vanishing.
+stateQueue.push(true, false, '', '', false, '', '', null, null)
+const emptyPickerRender = render({})
+const pickerSelects = findByClass(emptyPickerRender, 'dsh-handoff-mode-select')
+if (pickerSelects.length !== 2) throw new Error(`expected a preset picker and a model picker, got ${pickerSelects.length}`)
+if (pickerSelects[1].props.disabled !== true) throw new Error('an empty model picker must be disabled, not silently usable')
+if (!JSON.stringify(emptyPickerRender).includes('读不到任何模型')) throw new Error('an empty model picker must say why it is empty')
+
+// A catalog answer wins over the projected roster and names the provider
+// groups that could not be read.
+const catalogState = {
+  rows: [{ provider: 'local-0', model: 'qwen3.8', label: 'Local · qwen3.8' }],
+  problems: ['siliconflow'],
+  error: undefined,
+}
+let catalogDraft
+stateQueue.push(true, false, '', 'local-0/qwen3.8', false, '', '', null, catalogState)
+const catalogRender = render({ inputActions: { setDraft: (value) => { catalogDraft = value }, submit() {} } })
+const catalogText = JSON.stringify(catalogRender)
+if (!catalogText.includes('Local · qwen3.8')) throw new Error('the catalog label must reach the option')
+if (!catalogText.includes('清单来自 DSH 当前可用的模型')) throw new Error('the panel must say the list came from the catalog')
+if (!catalogText.includes('这些供应商没读到：siliconflow')) throw new Error('unreadable providers must be named')
+findPrimary(catalogRender).props.onClick()
+if (typeof catalogDraft !== 'string' || !catalogDraft.includes('"provider": "local-0"')) {
+  throw new Error(`the chosen model must reach the handoff draft: ${String(catalogDraft)}`)
+}
 
 console.log('client selftest: ok')
