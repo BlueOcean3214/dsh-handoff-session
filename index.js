@@ -38,6 +38,14 @@ const DEFAULTS = Object.freeze({
   contextWatch: 0.4,
   contextSoft: 0.6,
   contextUrgent: 0.85,
+  // Absolute token thresholds let a large-window model (1M context) still hand
+  // off before attention degrades, while a small-window model keeps its ratio
+  // thresholds. A cold prompt cache (last request's cache hit below 1) tightens
+  // the effective context ratio, because re-reading a cold prefix is expensive.
+  contextTokensWatch: 48000,
+  contextTokensSoft: 100000,
+  contextTokensUrgent: 160000,
+  coldCacheBoost: 0.5,
   handoffDir: '.dsh/handoffs',
   language: 'zh',
   // Empty = use the localized built-in wording in the Client half. A non-empty
@@ -71,6 +79,7 @@ const LABELS = {
     turnStep: '轮次 / 步数',
     cwd: '工作目录',
     preset: 'Agent 预设',
+    model: '模型',
     goal: '目标',
     state: '当前状态',
     completed: '已完成',
@@ -110,6 +119,7 @@ const LABELS = {
     turnStep: 'Turn / step',
     cwd: 'Working directory',
     preset: 'Agent preset',
+    model: 'Model',
     goal: 'Goal',
     state: 'Current state',
     completed: 'Completed',
@@ -167,6 +177,10 @@ function normalizeConfig(raw) {
   const contextWatch = clamp(finite(input.contextWatch, DEFAULTS.contextWatch), 0, 1)
   const contextSoft = clamp(Math.max(contextWatch, finite(input.contextSoft, DEFAULTS.contextSoft)), 0, 1)
   const contextUrgent = clamp(Math.max(contextSoft, finite(input.contextUrgent, DEFAULTS.contextUrgent)), 0, 1)
+  const contextTokensWatch = Math.max(0, finite(input.contextTokensWatch, DEFAULTS.contextTokensWatch))
+  const contextTokensSoft = Math.max(contextTokensWatch, finite(input.contextTokensSoft, DEFAULTS.contextTokensSoft))
+  const contextTokensUrgent = Math.max(contextTokensSoft, finite(input.contextTokensUrgent, DEFAULTS.contextTokensUrgent))
+  const coldCacheBoost = clamp(finite(input.coldCacheBoost, DEFAULTS.coldCacheBoost), 0, 4)
   const subagentMode = SUBAGENT_MODES.has(String(input.subagents ?? '').toLowerCase())
     ? String(input.subagents).toLowerCase()
     : DEFAULTS.subagents
@@ -180,6 +194,10 @@ function normalizeConfig(raw) {
     contextWatch,
     contextSoft,
     contextUrgent,
+    contextTokensWatch,
+    contextTokensSoft,
+    contextTokensUrgent,
+    coldCacheBoost,
     handoffDir: typeof input.handoffDir === 'string' && input.handoffDir.trim() !== '' ? input.handoffDir.trim() : DEFAULTS.handoffDir,
     language: String(input.language ?? DEFAULTS.language).toLowerCase().startsWith('en') ? 'en' : 'zh',
     handoffPrompt: typeof input.handoffPrompt === 'string' ? input.handoffPrompt.trim().slice(0, HANDOFF_PROMPT_MAX) : DEFAULTS.handoffPrompt,
@@ -221,15 +239,26 @@ function higherLevel(level, candidate) {
 /** Compute the current handoff pressure from the folded Session state. */
 function assess(state, config) {
   const ratio = state.contextWindow > 0 && state.lastInputTokens > 0 ? state.lastInputTokens / state.contextWindow : 0
+  const tokenCount = state.lastInputTokens > 0 ? state.lastInputTokens : 0
+  const cacheHit = tokenCount > 0 ? clamp(Number(state.lastCacheHit ?? 1), 0, 1) : 1
+  const coldBoost = 1 + config.coldCacheBoost * (1 - cacheHit)
+  const effectiveRatio = ratio * coldBoost
   const turnLevel = metricLevel(state.turn, config.turnsWatch, config.turnsSoft, config.turnsUrgent)
   const stepLevel = metricLevel(state.step, config.stepsWatch, config.stepsSoft, config.stepsUrgent)
-  const contextLevel = metricLevel(ratio, config.contextWatch, config.contextSoft, config.contextUrgent)
+  const ratioLevel = metricLevel(effectiveRatio, config.contextWatch, config.contextSoft, config.contextUrgent)
+  const tokenLevel = metricLevel(tokenCount, config.contextTokensWatch, config.contextTokensSoft, config.contextTokensUrgent)
+  const contextLevel = higherLevel(ratioLevel, tokenLevel)
   const level = [turnLevel, stepLevel, contextLevel].reduce(higherLevel, 'low')
   const signals = []
   if (turnLevel !== 'low') signals.push(`turn ${state.turn} (${turnLevel})`)
   if (stepLevel !== 'low') signals.push(`step ${state.step} (${stepLevel})`)
-  if (contextLevel !== 'low') signals.push(`context ${Math.round(ratio * 100)}% (${contextLevel})`)
-  return { level, ratio, turnLevel, stepLevel, contextLevel, signals }
+  if (contextLevel !== 'low') {
+    signals.push(`context ${Math.round(ratio * 100)}% / ${formatTokens(tokenCount)} tokens (${contextLevel})`)
+  }
+  if (ratio > 0 && effectiveRatio > ratio * 1.01) {
+    signals.push(`cold cache ${Math.round(cacheHit * 100)}% hit; effective context ${Math.round(effectiveRatio * 100)}%`)
+  }
+  return { level, ratio, effectiveRatio, cacheHit, tokenCount, turnLevel, stepLevel, contextLevel, ratioLevel, tokenLevel, signals }
 }
 
 /** Build the model-facing pressure block. Empty string means "say nothing". */
@@ -262,7 +291,7 @@ function pressureText(state, assessment, config) {
     lines.push('handoff: not needed yet; keep working.')
   }
   if (assessment.signals.length > 0) lines.push(`signals: ${assessment.signals.join(', ')}`)
-  lines.push(`thresholds: recommended at turn>=${config.turnsSoft}, step>=${config.stepsSoft}, context>=${Math.round(config.contextSoft * 100)}%; urgent at turn>=${config.turnsUrgent}, step>=${config.stepsUrgent}, context>=${Math.round(config.contextUrgent * 100)}%`)
+  lines.push(`thresholds: recommended at turn>=${config.turnsSoft}, step>=${config.stepsSoft}, context>=${Math.round(config.contextSoft * 100)}% or ${formatTokens(config.contextTokensSoft)} tokens; urgent at turn>=${config.turnsUrgent}, step>=${config.stepsUrgent}, context>=${Math.round(config.contextUrgent * 100)}% or ${formatTokens(config.contextTokensUrgent)} tokens${config.coldCacheBoost > 0 ? '; a cold prompt cache tightens the effective context ratio' : ''}`)
   lines.push('</session-pressure>')
   return lines.join('\n')
 }
@@ -286,7 +315,7 @@ When the handoff request names a next-Session mode (for example \`agentPreset: "
 
 ${config.subagents === 'off' ? '' : `The handoff also snapshots this Session's subagents into the document. With \`subagents: "${config.subagents}"\`, still-running ones are ${config.subagents === 'interrupt' ? 'interrupted (fire-and-forget) so they stop spending tokens' : 'left running'}; the fresh Session receives a self-contained resume prompt for each unfinished subagent and respawns it with its own \`subagent\` tool. Do not rely on the fresh Session being able to message the old children directly.`}
 
-Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}%; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}%.`
+Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}% / ${formatTokens(config.contextTokensSoft)} tokens; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}% / ${formatTokens(config.contextTokensUrgent)} tokens.${config.coldCacheBoost > 0 ? ' When the last request\'s prompt cache hit rate is low, the effective context ratio is raised so the handoff trigger fires earlier.' : ''}`
 }
 
 /** Render a bullet list, preserving multi-line items with indentation. */
@@ -682,7 +711,7 @@ function buildTranscriptMarkdown(options) {
 
 /** Build the durable handoff document. */
 function buildHandoffMarkdown(options) {
-  const { args, session, cwd, now, config, state, transcriptPath, preset, subagents } = options
+  const { args, session, cwd, now, config, state, transcriptPath, preset, model, subagents } = options
   const labels = LABELS[config.language]
   const lines = [`# ${labels.title}`, '']
   lines.push(`- ${labels.createdAt}: ${now.toISOString()}`)
@@ -691,6 +720,7 @@ function buildHandoffMarkdown(options) {
   lines.push(`- ${labels.cwd}: \`${cwd}\``)
   const nextPreset = typeof preset === 'string' && preset !== '' ? preset : session.header.agentPreset
   if (nextPreset !== undefined) lines.push(`- ${labels.preset}: \`${nextPreset}\``)
+  if (typeof model === 'string' && model !== '') lines.push(`- ${labels.model}: \`${model}\``)
   lines.push('')
 
   if (typeof args.goal === 'string' && args.goal.trim() !== '') {
@@ -1128,6 +1158,10 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
           type: 'string',
           description: 'Agent preset id for the fresh Session, chosen by the user in the handoff panel. Omit to inherit the current Session preset.',
         },
+        model: {
+          type: 'string',
+          description: 'Optional LLM model for the fresh Session, written as provider/model (for example deepseek/deepseek-chat). Validate against this profile\'s available models. Omit to keep the profile default/current model.',
+        },
       },
       required: ['summary', 'nextPrompt'],
       additionalProperties: false,
@@ -1153,6 +1187,7 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
             required: ['available', 'total', 'running', 'interrupted', 'takeover', 'omitted'],
             additionalProperties: false,
           },
+          model: { type: 'string' },
           message: { type: 'string' },
         },
         required: ['status', 'newSessionId', 'handoffPath', 'transcriptPath', 'subagents', 'message'],
@@ -1194,6 +1229,117 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
   }
 }
 
+/**
+ * Parse a `provider/model` selection. The provider is the text before the
+ * first slash; the model id may itself contain slashes.
+ */
+function parseModelChoice(raw) {
+  const value = String(raw ?? '').trim()
+  const slash = value.indexOf('/')
+  if (slash <= 0 || slash === value.length - 1) return undefined
+  return { provider: value.slice(0, slash), model: value.slice(slash + 1) }
+}
+
+/** Validate a requested next-Session model against this profile's LLM catalog. */
+async function resolveModelChoice(ctx, raw) {
+  const choice = parseModelChoice(raw)
+  if (choice === undefined) {
+    throw new Error(`The next-Session model must be written as provider/model (for example deepseek/deepseek-chat); got "${raw}"`)
+  }
+  const llm = serviceOf(ctx, 'llm')
+  if (llm === undefined) {
+    throw new Error('Selecting a next-Session model needs the DSH llm service, which this DSH build does not expose')
+  }
+  const providers = typeof llm.listProviders === 'function' ? llm.listProviders() : undefined
+  if (Array.isArray(providers) && providers.length > 0) {
+    const known = providers.map((provider) => provider?.id).filter((id) => typeof id === 'string' && id !== '')
+    if (known.length > 0 && !known.includes(choice.provider)) {
+      throw new Error(`Unknown model provider "${choice.provider}". Available providers: ${known.join(', ')}`)
+    }
+  }
+  if (typeof llm.listModels === 'function') {
+    let models
+    try {
+      models = await llm.listModels(choice.provider)
+    } catch (error) {
+      throw new Error(`Could not list models for provider "${choice.provider}": ${String(error?.message ?? error)}`)
+    }
+    if (Array.isArray(models) && models.length > 0 && !models.some((entry) => entry?.id === choice.model)) {
+      const names = models.map((entry) => entry?.id).filter((id) => typeof id === 'string' && id !== '')
+      throw new Error(`Unknown model "${raw}" for provider "${choice.provider}". Available: ${names.slice(0, 20).join(', ')}${names.length > 20 ? ', …' : ''}`)
+    }
+  }
+  return choice
+}
+
+/**
+ * Resolve the model the initiating Session is actually using, so a handoff
+ * without an explicit model keeps working on the same route instead of
+ * silently falling back to the profile default.
+ */
+function inheritedModelSelection(session, agent) {
+  try {
+    const live = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
+    if (live !== null && typeof live === 'object'
+      && typeof live.provider === 'string' && live.provider !== ''
+      && typeof live.model === 'string' && live.model !== '') {
+      return {
+        provider: live.provider,
+        model: live.model,
+        ...(typeof live.reasoningEffort === 'string' && live.reasoningEffort !== ''
+          ? { reasoningEffort: live.reasoningEffort }
+          : {}),
+      }
+    }
+  } catch {
+    // Fall through to the durable request header.
+  }
+  try {
+    const config = typeof session?.requestHeader === 'function' ? session.requestHeader()?.config : undefined
+    if (config !== null && typeof config === 'object'
+      && typeof config.provider === 'string' && config.provider !== ''
+      && typeof config.model === 'string' && config.model !== '') {
+      return { provider: config.provider, model: config.model }
+    }
+  } catch {
+    // No durable header is available; leave the profile default in place.
+  }
+  return undefined
+}
+
+/** Record the requested model on a freshly created Session before its first prompt. */
+async function applyFreshSessionModel(sessionController, sessionId, choice) {
+  if (typeof sessionController.selectModel === 'function') {
+    await sessionController.selectModel({
+      sessionId,
+      provider: choice.provider,
+      model: choice.model,
+      ...(choice.reasoningEffort === undefined ? {} : { reasoningEffort: choice.reasoningEffort }),
+    })
+    return
+  }
+  if (typeof sessionController.resolveAgent !== 'function') {
+    throw new Error('this DSH build does not expose sessionController.resolveAgent, so the next-Session model cannot be selected')
+  }
+  const found = await sessionController.resolveAgent(sessionId)
+  if (found?.error !== undefined) {
+    const reason = found.error?.message ?? found.error?.code ?? 'unknown error'
+    throw new Error(`could not resolve fresh Session ${sessionId}: ${String(reason)}`)
+  }
+  // The real Controller returns { agent } | { error }; tolerate a direct Agent
+  // from older or test doubles that predate the envelope.
+  const agent = found?.agent ?? found
+  const selector = agent?.model
+  if (selector === undefined || typeof selector.select !== 'function') {
+    throw new Error('this DSH build does not expose agent.model.select, so the next-Session model cannot be selected')
+  }
+  selector.select({
+    provider: choice.provider,
+    model: choice.model,
+    ...(choice.reasoningEffort === undefined ? {} : { reasoningEffort: choice.reasoningEffort }),
+  })
+}
+
 /** Perform the handoff: document, fresh Session, continuation prompt. */
 async function performHandoff(options) {
   const { ctx, config, session, args, exec, getPressureState } = options
@@ -1205,6 +1351,7 @@ async function performHandoff(options) {
     step: 0,
     contextWindow: 0,
     lastInputTokens: 0,
+    lastCacheHit: 1,
     totalTokens: 0,
     inputTokens: 0,
     cacheReadTokens: 0,
@@ -1219,6 +1366,7 @@ async function performHandoff(options) {
   const requestedPreset = typeof args?.agentPreset === 'string' && args.agentPreset.trim() !== ''
     ? args.agentPreset.trim()
     : undefined
+  const requestedModel = typeof args?.model === 'string' ? args.model.trim() : ''
   if (summary === '') throw new Error('session_handoff requires a non-empty summary')
   if (nextPrompt === '') throw new Error('session_handoff requires a non-empty nextPrompt')
 
@@ -1229,6 +1377,20 @@ async function performHandoff(options) {
     || typeof sessionController.create !== 'function'
     || typeof sessionController.prompt !== 'function') {
     throw new Error('session_handoff needs the DSH sessionController service (create/prompt), which this DSH build does not expose. Update dsh-handoff-session; if it is already the latest version, this DSH release is not supported yet.')
+  }
+
+  // Validate the requested next-Session model before writing anything. Prefix
+  // form is provider/model; a model id may itself contain slashes.
+  let modelChoice
+  let modelInherited = false
+  if (requestedModel !== '') {
+    modelChoice = await resolveModelChoice(ctx, requestedModel)
+  } else {
+    const inherited = inheritedModelSelection(session, exec.agent)
+    if (inherited !== undefined) {
+      modelChoice = inherited
+      modelInherited = true
+    }
   }
 
   const normalized = {
@@ -1303,7 +1465,8 @@ async function performHandoff(options) {
   const subagents = await collectSubagents(ctx, session, config, exec.agent)
   const subagentStats = subagentCounters(subagents, config)
 
-  const markdown = buildHandoffMarkdown({ args: normalized, session, cwd, now, config, state, transcriptPath, preset: requestedPreset, subagents })
+  const modelLabel = modelChoice !== undefined ? `${modelChoice.provider}/${modelChoice.model}` : undefined
+  const markdown = buildHandoffMarkdown({ args: normalized, session, cwd, now, config, state, transcriptPath, preset: requestedPreset, model: modelLabel, subagents })
   const handoffPath = join(directory, `handoff-${stamp}-${safeSession}.md`)
   await writeFile(handoffPath, markdown, 'utf8')
 
@@ -1360,6 +1523,20 @@ async function performHandoff(options) {
 
   const appliedTitle = await applyFreshSessionTitle(ctx, sessionController, created.sessionId, freshTitle)
 
+  let modelApplied = false
+  if (modelChoice !== undefined) {
+    try {
+      await applyFreshSessionModel(sessionController, created.sessionId, modelChoice)
+      modelApplied = true
+    } catch (error) {
+      if (modelInherited) {
+        ctx.logger?.warn?.(`session_handoff: the fresh Session could not inherit ${modelChoice.provider}/${modelChoice.model}: ${String(error?.message ?? error)}`)
+      } else {
+        throw new Error(`The fresh Session ${created.sessionId} was created, but selecting model ${modelLabel} failed: ${String(error?.message ?? error)}. The handoff document is at ${handoffPath}.`)
+      }
+    }
+  }
+
   const continuation = buildContinuationPrompt({
     handoffPath,
     title: appliedTitle ?? freshTitle,
@@ -1390,6 +1567,7 @@ async function performHandoff(options) {
     `- New Session: ${created.sessionId}`,
     ...(appliedTitle !== undefined ? [`- Session title: ${appliedTitle}`] : []),
     ...(presetDropped ? [`- Preset: ${preset} is not available in this profile, so the new Session uses the default preset`] : []),
+    ...(modelApplied && modelLabel !== undefined ? [`- Model: ${modelInherited ? 'inherited ' : ''}${modelLabel}`] : []),
     ...(attachNote ? [attachNote] : []),
     ...(recordedId !== undefined && previousTarget?.durable === false ? [`- Replaced: ${recordedId} (${previousTarget.reason})`] : []),
     `- Handoff document: ${handoffPath}`,
@@ -1400,7 +1578,15 @@ async function performHandoff(options) {
     '- Continuation prompt: queued in the new Session',
     'Switch to the new Session in the sidebar to continue.',
   ].join('\n')
-  return { status: 'created', newSessionId: created.sessionId, handoffPath, transcriptPath: transcriptPath ?? null, subagents: subagentStats, message }
+  return {
+    status: 'created',
+    newSessionId: created.sessionId,
+    handoffPath,
+    transcriptPath: transcriptPath ?? null,
+    subagents: subagentStats,
+    ...(modelApplied && modelLabel !== undefined ? { model: modelLabel } : {}),
+    message,
+  }
 }
 
 /** Read the current agent-preset roster, tolerating profiles without the registry. */
@@ -1447,7 +1633,7 @@ function readPressureState(handle, projections, session) {
 }
 
 /** Register the pressure projection. */
-function registerProjection(ctx, config, getPresets) {
+function registerProjection(ctx, config, getPresets, getModels) {
   const projections = serviceOf(ctx, 'sessionProjections')
   if (projections === undefined || typeof projections.register !== 'function') {
     ctx.logger?.warn?.('session-handoff: this DSH build exposes no sessionProjections service; pressure metrics and the panel status stay empty until it returns')
@@ -1455,7 +1641,7 @@ function registerProjection(ctx, config, getPresets) {
   }
   return projections.register({
     key: PROJECTION_KEY,
-    stateVersion: 3,
+    stateVersion: 4,
     stateSchema: { parse: (value) => value },
     wire: {
       viewSchema: { parse: (value) => value },
@@ -1468,7 +1654,16 @@ function registerProjection(ctx, config, getPresets) {
           lastInputTokens: state.lastInputTokens,
           totalTokens: state.totalTokens,
           ratio: assessment.ratio,
+          effectiveRatio: assessment.effectiveRatio,
+          cacheHit: assessment.cacheHit,
+          tokenCount: assessment.tokenCount,
+          tokenLevel: assessment.tokenLevel,
+          ratioLevel: assessment.ratioLevel,
           level: assessment.level,
+          contextTokensWatch: config.contextTokensWatch,
+          contextTokensSoft: config.contextTokensSoft,
+          contextTokensUrgent: config.contextTokensUrgent,
+          coldCacheBoost: config.coldCacheBoost,
           metrics: [
             {
               id: 'turns',
@@ -1503,6 +1698,7 @@ function registerProjection(ctx, config, getPresets) {
           autoOpenNewSession: config.autoOpenNewSession,
           handoffPrompt: config.handoffPrompt,
           presets: typeof getPresets === 'function' ? getPresets() : [],
+          models: typeof getModels === 'function' ? getModels() : [],
         }
       },
     },
@@ -1511,6 +1707,7 @@ function registerProjection(ctx, config, getPresets) {
       step: 0,
       contextWindow: 0,
       lastInputTokens: 0,
+      lastCacheHit: 1,
       totalTokens: 0,
       inputTokens: 0,
       cacheReadTokens: 0,
@@ -1543,6 +1740,7 @@ function registerProjection(ctx, config, getPresets) {
           return {
             ...state,
             lastInputTokens: prompt,
+            lastCacheHit: prompt > 0 ? cacheRead / prompt : 1,
             totalTokens: state.totalTokens + total,
             inputTokens: state.inputTokens + prompt,
             cacheReadTokens: state.cacheReadTokens + cacheRead,
@@ -1590,12 +1788,13 @@ export async function apply(ctx, rawConfig) {
   const completed = new Map()
   const inFlight = new Map()
   let presets = []
+  let models = []
   let pressureHandle
   const projections = serviceOf(ctx, 'sessionProjections')
   try {
     // 0.2.2+/0.3 return an awaitable handle; 0.2.0/0.2.1 return a synchronous
     // disposer and must be read through the registry-level stateOf fallback.
-    pressureHandle = await registerProjection(ctx, config, () => presets)
+    pressureHandle = await registerProjection(ctx, config, () => presets, () => models)
   } catch (error) {
     ctx.logger?.warn?.(`session-handoff: the pressure projection could not be registered on this DSH build (${String(error)}); continuing without pressure metrics`)
   }
@@ -1618,6 +1817,51 @@ export async function apply(ctx, rawConfig) {
       })
     }
     refreshPresets()
+
+    // Refresh the next-Session model catalog for the UI picker. Listing models
+    // is asynchronous and may hit provider catalogs, so it is cached here and
+    // re-read on a slow interval instead of inside the projection view.
+    let modelTimer
+    const refreshModels = async () => {
+      if (stopped) return
+      const llm = serviceOf(ctx, 'llm')
+      if (llm === undefined || typeof llm.listModels !== 'function') return
+      let providers = []
+      try {
+        providers = typeof llm.listProviders === 'function' ? (llm.listProviders() ?? []) : []
+      } catch {
+        return
+      }
+      if (!Array.isArray(providers) || providers.length === 0) return
+      const rows = []
+      for (const provider of providers) {
+        if (stopped) return
+        const providerId = typeof provider?.id === 'string' ? provider.id : ''
+        if (providerId === '') continue
+        const providerName = typeof provider?.name === 'string' && provider.name !== '' ? provider.name : providerId
+        let listed
+        try {
+          listed = await llm.listModels(providerId)
+        } catch {
+          continue
+        }
+        if (!Array.isArray(listed)) continue
+        for (const entry of listed) {
+          const modelId = typeof entry?.id === 'string' ? entry.id : ''
+          if (modelId === '') continue
+          rows.push({
+            id: `${providerId}/${modelId}`,
+            provider: providerId,
+            providerName,
+            model: modelId,
+            name: typeof entry?.name === 'string' && entry.name !== '' ? entry.name : modelId,
+          })
+        }
+      }
+      if (!stopped) models = rows
+    }
+    void refreshModels()
+    modelTimer = setInterval(() => { void refreshModels() }, 300000)
 
     const disposers = []
     // Each contribution is installed independently: a DSH build that changes
@@ -1649,9 +1893,88 @@ export async function apply(ctx, rawConfig) {
       },
     }))
     install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, getPressureState)))
+    install('the /handoff command', () => {
+      const commands = serviceOf(ctx, 'commands')
+      if (commands === undefined || typeof commands.register !== 'function') {
+        throw new Error('the DSH commands service is not available')
+      }
+      return commands.register({
+        name: 'handoff',
+        description: config.language === 'en'
+          ? 'Hand off this Session into a fresh Session now; optional provider/model and continuation instruction'
+          : '立即把当前会话交接给新会话；可带新会话模型 provider/model 和续接指令',
+        input: {
+          hint: config.language === 'en' ? '[provider/model] [instruction]' : '[provider/model] [续接指令]',
+        },
+        handler: async ({ agent, rawInput, signal }) => {
+          try {
+            if (agent === undefined || agent.session === undefined) {
+              throw new Error('/handoff must run inside an agent Session')
+            }
+            const session = agent.session
+            const header = session.header
+            if (header.origin === 'subagent' || header.parentSession !== undefined) {
+              throw new Error('/handoff is only available in a top-level Session, not in a subagent Session')
+            }
+            const trimmed = String(rawInput ?? '').trim()
+            let model
+            let instruction = ''
+            const first = trimmed.split(/\s+/, 1)[0] ?? ''
+            if (/^[^\s/]+\/\S+$/.test(first)) {
+              model = first
+              instruction = trimmed.slice(first.length).trim()
+            } else {
+              instruction = trimmed
+            }
+            const running = inFlight.get(session.id)
+            if (running !== undefined) {
+              const result = await running
+              return { kind: 'success', text: result.message }
+            }
+            const state = getPressureState(session)
+            const title = currentSessionTitle(ctx, session)
+            const summaryParts = [
+              'User requested an immediate handoff with the /handoff command.',
+              title ? `Current Session title: ${title}.` : undefined,
+              state === undefined
+                ? undefined
+                : `State at request: turn ${state.turn}, step ${state.step}, context ${formatTokens(state.lastInputTokens)} tokens.`,
+            ].filter(Boolean)
+            const nextPrompt = instruction !== ''
+              ? `${instruction}\n\nContinue the work from the previous Session. Read the handoff document first; open the transcript sidecar and grep it only for details the handoff does not cover.`
+              : 'Continue the work from the previous Session. Read the handoff document first; open the transcript sidecar and grep it only for details the handoff does not cover.'
+            const args = {
+              summary: summaryParts.join(' '),
+              nextPrompt,
+              ...(title ? { goal: title } : {}),
+              ...(model ? { model } : {}),
+            }
+            const operation = performHandoff({
+              ctx,
+              config,
+              session,
+              args,
+              exec: { signal, agent, concludeTurn: () => {} },
+              getPressureState,
+            })
+            inFlight.set(session.id, operation)
+            try {
+              const result = await operation
+              completed.set(session.id, result)
+              return { kind: 'success', text: result.message }
+            } finally {
+              inFlight.delete(session.id)
+            }
+          } catch (error) {
+            return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
+          }
+        },
+      })
+    })
     return () => {
       stopped = true
       if (presetTimer !== undefined) clearTimeout(presetTimer)
+      if (modelTimer !== undefined) clearInterval(modelTimer)
       for (const dispose of disposers.reverse()) {
         try {
           dispose?.()

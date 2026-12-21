@@ -54,6 +54,11 @@ window.__ModuleLoader__.load({
         modeBroken: '（不可用）',
         modeDefault: '默认',
         modePrompt: '下个会话模式：{name}（agentPreset: "{id}"）。请在调用 session_handoff 时把 agentPreset 设为 "{id}"。',
+        model: '下个会话模型',
+        modelInherit: '继承当前模型',
+        modelHint: '新会话用这个模型启动',
+        modelNone: '暂无可用模型',
+        modelPrompt: '下个会话模型：{model}。请在调用 session_handoff 时把 model 设为 "{model}"。',
         threshold: '建议阈值',
         step1: '写入交接文档',
         step2: '开启新会话',
@@ -104,6 +109,11 @@ window.__ModuleLoader__.load({
         modeBroken: ' (unavailable)',
         modeDefault: 'default',
         modePrompt: 'Next session mode: {name} (agentPreset: "{id}"). When calling session_handoff, set agentPreset to "{id}".',
+        model: 'Next session model',
+        modelInherit: 'Inherit current model',
+        modelHint: 'The fresh session starts with this model',
+        modelNone: 'No models available',
+        modelPrompt: 'Next session model: {model}. When calling session_handoff, set model to "{model}".',
         threshold: 'Suggested at',
         step1: 'Write the handoff',
         step2: 'Open a fresh session',
@@ -269,6 +279,7 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = React.useState(false)
       const [sent, setSent] = React.useState(false)
       const [preset, setPreset] = React.useState('')
+      const [model, setModel] = React.useState('')
       const [editing, setEditing] = React.useState(false)
       const [draftPrompt, setDraftPrompt] = React.useState('')
       const [customPrompt, setCustomPrompt] = React.useState(readStoredPrompt())
@@ -343,6 +354,9 @@ window.__ModuleLoader__.load({
       const presets = Array.isArray(view?.presets)
         ? view.presets.filter((row) => row !== null && typeof row === 'object' && typeof row.id === 'string' && row.id !== '')
         : []
+      const models = Array.isArray(view?.models)
+        ? view.models.filter((row) => row !== null && typeof row === 'object' && typeof row.id === 'string' && row.id !== '')
+        : []
       const succeeded = view?.handoffSucceeded === true
       const pending = view?.handoffPending === true || sent
       const accent = succeeded ? LEVEL_COLOR.low : LEVEL_COLOR[level] ?? LEVEL_COLOR.low
@@ -399,11 +413,15 @@ window.__ModuleLoader__.load({
         if (chosen !== undefined && chosen.broken !== true) {
           prompt += `\n\n${t('modePrompt').replace('{name}', chosen.name ?? chosen.id).replaceAll('{id}', chosen.id)}`
         }
+        const chosenModel = models.find((row) => row.id === model)
+        if (chosenModel !== undefined) {
+          prompt += `\n\n${t('modelPrompt').replaceAll('{model}', chosenModel.id)}`
+        }
         inputActions.setDraft(prompt)
         inputActions.submit()
         setSent(true)
         setOpen(false)
-      }, [activePrompt, inputActions, level, preset, presets, ratio, step, succeeded, t, turn])
+      }, [activePrompt, inputActions, level, model, models, preset, presets, ratio, step, succeeded, t, turn])
 
       const openNewSession = React.useCallback(() => {
         const id = view?.newSessionId
@@ -511,6 +529,33 @@ window.__ModuleLoader__.load({
                 ),
                 h('span', { className: 'dsh-handoff-mode-hint' }, t('modeHint')),
               ),
+            models.length > 0 &&
+              h(
+                'div',
+                { className: 'dsh-handoff-mode' },
+                h(
+                  'label',
+                  { className: 'dsh-handoff-mode-label' },
+                  t('model'),
+                  h(
+                    'select',
+                    {
+                      className: 'dsh-handoff-mode-select',
+                      value: model,
+                      onChange: (event) => setModel(event.target.value),
+                    },
+                    h('option', { value: '' }, t('modelInherit')),
+                    ...models.map((row) =>
+                      h(
+                        'option',
+                        { key: row.id, value: row.id },
+                        `${row.providerName ?? row.provider} · ${row.name ?? row.model}`,
+                      ),
+                    ),
+                  ),
+                ),
+                h('span', { className: 'dsh-handoff-mode-hint' }, t('modelHint')),
+              ),
             h(
               'div',
               { className: 'dsh-handoff-prompt' },
@@ -611,13 +656,43 @@ window.__ModuleLoader__.load({
             style: { color: accent },
             onClick: canOpen ? openNewSession : () => setOpen((value) => !value),
           },
-          h('span', {
-            className: 'dsh-handoff-pip',
-            'data-level': pipLevel,
-            'aria-hidden': 'true',
-            style: { background: pipColor },
-          }),
+          (() => {
+            const ringRadius = 5
+            const ringLength = 2 * Math.PI * ringRadius
+            const ringRatio = Math.max(0, Math.min(1, Number(view?.ratio) || 0))
+            return h(
+              'svg',
+              {
+                className: 'dsh-handoff-ring',
+                width: 14,
+                height: 14,
+                viewBox: '0 0 14 14',
+                'data-level': pipLevel,
+                'aria-hidden': 'true',
+              },
+              h('circle', {
+                cx: 7,
+                cy: 7,
+                r: ringRadius,
+                fill: 'none',
+                stroke: 'var(--dsw-alias-bg-layer-2, rgba(0,0,0,.12))',
+                strokeWidth: 2,
+              }),
+              h('circle', {
+                cx: 7,
+                cy: 7,
+                r: ringRadius,
+                fill: 'none',
+                stroke: pipColor,
+                strokeWidth: 2,
+                strokeLinecap: 'round',
+                strokeDasharray: `${Math.round(ringRatio * ringLength * 100) / 100} ${ringLength}`,
+                transform: 'rotate(-90 7 7)',
+              }),
+            )
+          })(),
           h('span', { className: 'dsh-handoff-title' }, canOpen ? t('openNew') : t('title')),
+          !canOpen && h('span', { className: 'dsh-handoff-pct' }, pct(ratio)),
         ),
       )
     }
@@ -670,6 +745,22 @@ window.__ModuleLoader__.load({
         border-radius: 999px;
         background: var(--dsw-alias-state-success-primary, #16a34a);
       }
+      .dsh-handoff-ring {
+        flex: 0 0 auto;
+        margin-right: 5px;
+      }
+      .dsh-handoff-ring[data-level="recommended"],
+      .dsh-handoff-ring[data-level="urgent"],
+      .dsh-handoff-ring[data-level="pending"] {
+        animation: dsh-handoff-pulse 1.8s ease-in-out infinite;
+      }
+      .dsh-handoff-pct {
+        margin-left: 5px;
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.55));
+        font-size: 10px;
+        line-height: 18px;
+        font-variant-numeric: tabular-nums;
+      }
       .dsh-handoff-pip[data-level="recommended"],
       .dsh-handoff-pip[data-level="urgent"],
       .dsh-handoff-pip[data-level="pending"] {
@@ -680,7 +771,8 @@ window.__ModuleLoader__.load({
         50% { opacity: .55; }
       }
       @media (prefers-reduced-motion: reduce) {
-        .dsh-handoff-pip { animation: none !important; }
+        .dsh-handoff-pip,
+        .dsh-handoff-ring { animation: none !important; }
       }
       .dsh-handoff-pip-muted { background: var(--dsw-alias-label-tertiary, rgba(0,0,0,.28)); }
       .dsh-handoff-pop {

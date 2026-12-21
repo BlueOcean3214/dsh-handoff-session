@@ -129,6 +129,9 @@ const view = {
     { id: 'standard', name: 'Standard', isDefault: true, broken: false },
     { id: 'ptc', name: 'PTC', isDefault: false, broken: false },
   ],
+  models: [
+    { id: 'deepseek/deepseek-chat', provider: 'deepseek', providerName: 'DeepSeek', model: 'deepseek-chat', name: 'DeepSeek Chat' },
+  ],
 }
 
 function render(props) {
@@ -156,43 +159,48 @@ if (collapsedText.includes('"dsh-handoff-meta"')) throw new Error('collapsed ren
 // The collapsed strip carries a small status pip left of the title, coloured by
 // the current pressure level (green healthy / blue watch / amber recommended /
 // red urgent, plus pending and done).
-function findPip(node) {
+function findRing(node) {
   if (node === null || typeof node !== 'object') return undefined
   const className = node.props?.className
-  if (typeof className === 'string' && className.split(' ').includes('dsh-handoff-pip')) return node
+  if (typeof className === 'string' && className.split(' ').includes('dsh-handoff-ring')) return node
   const children = node.props?.children ?? node.children
   for (const child of Array.isArray(children) ? children : [children]) {
-    const found = findPip(child)
+    const found = findRing(child)
     if (found !== undefined) return found
   }
   return undefined
 }
 
-const collapsedPip = findPip(collapsed)
-if (collapsedPip === undefined) throw new Error('collapsed render missing status pip')
-if (collapsedPip.props['data-level'] !== 'recommended') {
-  throw new Error(`unexpected pip level: ${String(collapsedPip.props['data-level'])}`)
+const collapsedRing = findRing(collapsed)
+if (collapsedRing === undefined) throw new Error('collapsed render missing usage ring')
+if (collapsedRing.props['data-level'] !== 'recommended') {
+  throw new Error(`unexpected ring level: ${String(collapsedRing.props['data-level'])}`)
 }
-if (collapsedPip.props['aria-hidden'] !== 'true') throw new Error('status pip must be aria-hidden')
-if (typeof collapsedPip.props.style?.background !== 'string') throw new Error('status pip missing colour')
+if (collapsedRing.props['aria-hidden'] !== 'true') throw new Error('usage ring must be aria-hidden')
+const ringCircles = Array.isArray(collapsedRing.props.children) ? collapsedRing.props.children : [collapsedRing.props.children]
+if (ringCircles.length !== 2) throw new Error('usage ring must carry track and progress circles')
+if (typeof ringCircles[1]?.props?.stroke !== 'string') throw new Error('usage ring missing progress colour')
+if (typeof ringCircles[1]?.props?.strokeDasharray !== 'string') throw new Error('usage ring missing progress arc')
+if (!collapsedText.includes('dsh-handoff-pct') || !collapsedText.includes('62%')) throw new Error('collapsed render missing context percentage')
 
-const lowPip = findPip(render({ useProjection: () => ({ ...view, level: 'low' }) }))
-if (lowPip?.props['data-level'] !== 'low') throw new Error('healthy level must use the low pip')
-const urgentPip = findPip(render({ useProjection: () => ({ ...view, level: 'urgent' }) }))
-if (urgentPip?.props['data-level'] !== 'urgent') throw new Error('urgent level must use the urgent pip')
-const pendingPip = findPip(render({ useProjection: () => ({ ...view, handoffPending: true }) }))
-if (pendingPip?.props['data-level'] !== 'pending') throw new Error('pending handoff must use the pending pip')
-const donePip = findPip(render({ useProjection: () => ({ ...view, handoffSucceeded: true }) }))
-if (donePip?.props['data-level'] !== 'done') throw new Error('completed handoff must use the done pip')
+const lowRing = findRing(render({ useProjection: () => ({ ...view, level: 'low' }) }))
+if (lowRing?.props['data-level'] !== 'low') throw new Error('healthy level must use the low ring')
+const urgentRing = findRing(render({ useProjection: () => ({ ...view, level: 'urgent' }) }))
+if (urgentRing?.props['data-level'] !== 'urgent') throw new Error('urgent level must use the urgent ring')
+const pendingRing = findRing(render({ useProjection: () => ({ ...view, handoffPending: true }) }))
+if (pendingRing?.props['data-level'] !== 'pending') throw new Error('pending handoff must use the pending ring')
+const doneRing = findRing(render({ useProjection: () => ({ ...view, handoffSucceeded: true }) }))
+if (doneRing?.props['data-level'] !== 'done') throw new Error('completed handoff must use the done ring')
 // Regression guard: --dsw-alias-brand-primary resolves to neutral-bluish-1000
 // (near black) in the DSH light palette, which painted the watch pip black.
-const watchPip = findPip(render({ useProjection: () => ({ ...view, level: 'watch' }) }))
-if (watchPip?.props['data-level'] !== 'watch') throw new Error('watch level must use the watch pip')
-const watchPipColor = String(watchPip?.props.style?.background ?? '')
-if (watchPipColor.includes('brand-primary')) {
-  throw new Error(`watch pip must not use the near-black brand token: ${watchPipColor}`)
+const watchRing = findRing(render({ useProjection: () => ({ ...view, level: 'watch' }) }))
+if (watchRing?.props['data-level'] !== 'watch') throw new Error('watch level must use the watch ring')
+const watchCircles = Array.isArray(watchRing.props.children) ? watchRing.props.children : [watchRing.props.children]
+const watchRingColor = String(watchCircles[1]?.props?.stroke ?? '')
+if (watchRingColor.includes('brand-primary')) {
+  throw new Error(`watch ring must not use the near-black brand token: ${watchRingColor}`)
 }
-if (!watchPipColor.includes('blue')) throw new Error(`watch pip must be blue: ${watchPipColor}`)
+if (!watchRingColor.includes('blue')) throw new Error(`watch ring must be blue: ${watchRingColor}`)
 
 // The label itself is always tinted with the level colour, never a neutral
 // fallback that can render near-black on the dock.
@@ -216,13 +224,14 @@ if (collapsedBar.props.style.color.includes('label-secondary')) {
 
 // Expanded popover (force every useState call: open=true, sent=false, preset=ptc).
 let draft
-stateQueue.push(true, false, 'ptc')
+stateQueue.push(true, false, 'ptc', 'deepseek/deepseek-chat')
 const expanded = render({ inputActions: { setDraft: (value) => { draft = value }, submit() {} } })
 const expandedText = JSON.stringify(expanded)
 if (!expandedText.includes('dsh-handoff-pop')) throw new Error('expanded render missing popover')
 if (!expandedText.includes('dsh-handoff-metric')) throw new Error('expanded render missing metric rows')
 if (!expandedText.includes('dsh-handoff-actions')) throw new Error('expanded render missing actions')
 if (!expandedText.includes('dsh-handoff-mode-select')) throw new Error('expanded render missing mode picker')
+if (!expandedText.includes('下个会话模型')) throw new Error('expanded render missing model picker')
 
 // The chosen mode must reach the draft prompt as an explicit agentPreset id.
 function findPrimary(node) {
@@ -241,13 +250,16 @@ primary.props.onClick()
 if (typeof draft !== 'string' || !draft.includes('agentPreset: "ptc"')) {
   throw new Error(`handoff draft did not carry the chosen preset: ${String(draft)}`)
 }
+if (!draft.includes('把 model 设为 "deepseek/deepseek-chat"')) {
+  throw new Error(`handoff draft did not carry the chosen model: ${String(draft)}`)
+}
 
 // The handoff instruction itself is customisable. A saved edit on this device
 // wins over the built-in wording and over the Host config.
 const PROMPT_KEY = 'dsh-handoff-session.handoffPrompt'
 store.set(PROMPT_KEY, '自定义：等级 {level}，上下文 {pct}，第 {turn} 轮第 {step} 步')
 let customDraft
-stateQueue.push(true, false, '')
+stateQueue.push(true, false, '', '')
 const customExpanded = render({ inputActions: { setDraft: (value) => { customDraft = value }, submit() {} } })
 findPrimary(customExpanded).props.onClick()
 if (typeof customDraft !== 'string' || !customDraft.startsWith('自定义：等级 建议交接，上下文 62%，第 21 轮第 520 步')) {
@@ -257,7 +269,7 @@ store.delete(PROMPT_KEY)
 
 // Without a saved edit the Host config wording is used, still with placeholders.
 let configDraft
-stateQueue.push(true, false, '')
+stateQueue.push(true, false, '', '')
 const configExpanded = render({
   useProjection: () => ({ ...view, handoffPrompt: 'CFG {pct} / {turn}' }),
   inputActions: { setDraft: (value) => { configDraft = value }, submit() {} },
@@ -268,7 +280,7 @@ if (typeof configDraft !== 'string' || !configDraft.startsWith('CFG 62% / 21')) 
 }
 
 // The editor renders a textarea, and Save writes the wording to this device.
-stateQueue.push(true, false, '', true, '保存我 {level}')
+stateQueue.push(true, false, '', '', true, '保存我 {level}')
 const editingRender = render({})
 const editingText = JSON.stringify(editingRender)
 if (!editingText.includes('dsh-handoff-prompt-input')) throw new Error('prompt editor missing textarea')

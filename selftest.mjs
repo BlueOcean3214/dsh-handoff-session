@@ -9,6 +9,8 @@ const cleanup = []
 
 let projection
 let tool
+let command
+const selectedModels = []
 let pressureContext
 let policySection
 let concluded = false
@@ -192,7 +194,16 @@ const ctx = {
     // The real contract reports domain failures as { error }, never as a throw.
     async resolveAgent(sessionId) {
       if (!liveSessions.has(sessionId)) return { error: { code: 'session/not-found', message: `session "${sessionId}" not found` } }
-      return { agent: { id: sessionId } }
+      return {
+        agent: {
+          id: sessionId,
+          model: {
+            select(selection) {
+              selectedModels.push({ sessionId, ...selection })
+            },
+          },
+        },
+      }
     },
     async create(request) {
       createdRequest = request
@@ -221,11 +232,27 @@ const ctx = {
       return { title: request.title, seq: 1 }
     },
   },
+  commands: {
+    register(definition) {
+      command = definition
+      return () => {}
+    },
+  },
+  llm: {
+    listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+    async listModels(provider) {
+      return provider === 'deepseek'
+        ? [{ provider: 'deepseek', id: 'deepseek-chat', name: 'DeepSeek Chat' }]
+        : []
+    },
+  },
 }
 
 await apply(ctx, {})
 assert.ok(projection, 'projection registered')
 assert.ok(tool, 'tool registered')
+assert.ok(command, 'handoff command registered')
+assert.equal(command.name, 'handoff')
 assert.ok(policySection, 'policy section registered')
 assert.ok(pressureContext, 'pressure context registered')
 assert.equal(tool.name, 'session_handoff')
@@ -257,6 +284,7 @@ assert.equal(folded.lastInputTokens, 1800)
 assert.equal(folded.inputTokens, 1800)
 assert.equal(folded.totalTokens, 2000)
 assert.equal(folded.cacheReadTokens, 800)
+assert.ok(Math.abs(folded.lastCacheHit - 800 / 1800) < 0.0001, `expected lastCacheHit 800/1800, got ${folded.lastCacheHit}`)
 
 // A successful tool result flips the handoff flag; a failed one does not.
 folded = projection.apply(folded, { type: 'tool/call', data: { name: 'session_handoff', callId: 'call-1' } })
@@ -280,6 +308,46 @@ assert.match(pressure, /cache_read="98%"/)
 const policy = policySection.text
 assert.match(policy, /session_handoff/)
 assert.match(policy, /recommended at turn 20/)
+
+// Adaptive thresholds: absolute token count and a cold-cache boost, not only a
+// window-relative percentage. A small ratio in a huge window still warns once
+// the prompt itself passes the soft token threshold.
+const tokenView = projection.wire.view({
+  ...folded,
+  turn: 1,
+  step: 3,
+  contextWindow: 1000000,
+  lastInputTokens: 120000,
+  lastCacheHit: 1,
+})
+assert.equal(tokenView.tokenLevel, 'recommended')
+assert.equal(tokenView.ratioLevel, 'low')
+assert.equal(tokenView.level, 'recommended')
+assert.equal(tokenView.tokenCount, 120000)
+const coldView = projection.wire.view({
+  ...folded,
+  turn: 1,
+  step: 3,
+  contextWindow: 128000,
+  lastInputTokens: 60000,
+  lastCacheHit: 0.1,
+})
+assert.ok(coldView.effectiveRatio > coldView.ratio, 'cold cache must boost the effective ratio')
+assert.equal(coldView.level, 'recommended')
+const savedCache = { lastCacheHit: state.lastCacheHit, lastInputTokens: state.lastInputTokens }
+state.lastCacheHit = 0.1
+state.lastInputTokens = 60000
+const coldPressureText = pressureContext.text({ agent: { session } })
+assert.match(coldPressureText, /cold cache/)
+if (savedCache.lastCacheHit === undefined) delete state.lastCacheHit
+else state.lastCacheHit = savedCache.lastCacheHit
+state.lastInputTokens = savedCache.lastInputTokens
+
+// Model catalog and the /handoff command are exposed through ctx services.
+await new Promise((resolve) => setTimeout(resolve, 0))
+const catalogView = projection.wire.view(folded)
+assert.ok(Array.isArray(catalogView.models))
+assert.ok(catalogView.models.some((row) => row.id === 'deepseek/deepseek-chat'))
 
 // Exercise the full handoff.
 const result = await tool.execute(
@@ -616,6 +684,71 @@ const numbered = await tool.execute(
 )
 assert.equal(numbered.status, 'created')
 assert.equal(renamedRequests.at(-1).title, '培训、干部模块开发（续 2）')
+
+// Selecting the next-Session model: validated against the catalog, recorded in
+// the handoff document, and applied to the fresh Session before its prompt.
+const withModel = await tool.execute(
+  { summary: 'modeled', nextPrompt: 'modeled', model: 'deepseek/deepseek-chat', forceNew: true },
+  { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(withModel.status, 'created')
+assert.equal(withModel.model, 'deepseek/deepseek-chat')
+assert.ok(selectedModels.some((entry) =>
+  entry.sessionId === withModel.newSessionId && entry.provider === 'deepseek' && entry.model === 'deepseek-chat'))
+const modelDoc = await readFile(withModel.handoffPath, 'utf8')
+assert.match(modelDoc, /模型: `deepseek\/deepseek-chat`/)
+await assert.rejects(
+  () => tool.execute(
+    { summary: 'bad model', nextPrompt: 'bad model', model: 'nope/missing', forceNew: true },
+    { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+  ),
+  /Unknown model provider/,
+)
+
+// Without an explicit model, the fresh Session inherits the initiating agent's
+// live model selection (including reasoning effort) instead of the default.
+const inherited = await tool.execute(
+  { summary: 'inherited model', nextPrompt: 'inherited model', forceNew: true },
+  {
+    agent: {
+      session,
+      model: { current: () => ({ provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' }) },
+    },
+    signal: new AbortController().signal,
+    concludeTurn() {},
+  },
+)
+assert.equal(inherited.status, 'created')
+assert.equal(inherited.model, 'deepseek/deepseek-chat')
+assert.match(inherited.message, /- Model: inherited deepseek\/deepseek-chat/)
+assert.ok(selectedModels.some((entry) =>
+  entry.sessionId === inherited.newSessionId
+  && entry.provider === 'deepseek'
+  && entry.model === 'deepseek-chat'
+  && entry.reasoningEffort === 'high'))
+
+// /handoff: immediate handoff from a command, optional provider/model and
+// continuation instruction.
+const session2 = {
+  id: 'old-session-2',
+  header: { ...session.header },
+  snapshotEvents: () => session.snapshotEvents(),
+}
+const commandResult = await command.handler({
+  agent: { session: session2 },
+  rawInput: 'deepseek/deepseek-chat Continue the plugin work',
+  signal: new AbortController().signal,
+})
+assert.equal(commandResult.kind, 'success', commandResult.text)
+assert.match(commandResult.text, /Handoff complete/)
+assert.match(promptedRequest.content[0].text, /Continue the plugin work/)
+const subagentCommand = await command.handler({
+  agent: { session: { ...session2, id: 'child-1', header: { ...session2.header, origin: 'subagent' } } },
+  rawInput: '',
+  signal: new AbortController().signal,
+})
+assert.equal(subagentCommand.kind, 'error')
+assert.match(subagentCommand.text, /subagent/)
 
 for (const dispose of cleanup.reverse()) dispose?.()
 await rm(temp, { recursive: true, force: true })

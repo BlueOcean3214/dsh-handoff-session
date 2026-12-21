@@ -1,7 +1,7 @@
 {
   "name": "dsh-handoff-session",
-  "version": "0.9.8",
-  "description": "Pressure-aware session handoff for DeepSeek Harness: writes a handoff doc before a long session degrades, then continues in a fresh session in the same workspace. Subagents are snapshotted, still-running ones are interrupted, and unfinished tasks are handed to fresh subagents; a session without subagents simply gets the normal handoff. The handoff request itself is editable from the panel. A status pip and its label shade from green to blue to amber to red as pressure rises.",
+  "version": "0.10.0",
+  "description": "Automatic session handoff for DeepSeek Harness before long sessions degrade: migrates subagents and unfinished tasks to a fresh Session, lets you pick or inherit the next model and agent preset, adds a /handoff command, token-aware pressure thresholds, a live usage ring, and a searchable transcript.",
   "type": "module",
   "license": "MIT",
   "keywords": [
@@ -25,6 +25,9 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "assets/screenshots/*.png",
+    "screenshots.json",
+    "docs/*.md",
     "README.md",
     "market/index.json"
   ],

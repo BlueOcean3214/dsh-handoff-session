@@ -13,6 +13,13 @@
         contextWatch: 0.40
         contextSoft: 0.60
         contextUrgent: 0.85
+        # Absolute token thresholds work alongside the ratio thresholds, so a
+        # large-window model still hands off before quality degrades.
+        contextTokensWatch: 48000
+        contextTokensSoft: 100000
+        contextTokensUrgent: 160000
+        # Raise the effective context ratio when the prompt cache is cold.
+        coldCacheBoost: 0.5
         # Where handoff documents are written, relative to the session cwd.
         handoffDir: .dsh/handoffs
         # Language for the generated document and the new-session prompt.
