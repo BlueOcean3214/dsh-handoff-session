@@ -22,6 +22,9 @@ import { isAbsolute, join } from 'node:path'
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
 
+/** Titles copied from an older handoff prompt are not useful Session names. */
+const GENERIC_HANDOFF_TITLE_RE = /^(?:你正在接手一个已经交接的会|You are taking over a session through a handoff)/i
+
 const DEFAULTS = Object.freeze({
   turnsWatch: 10,
   turnsSoft: 20,
@@ -720,9 +723,74 @@ function buildHandoffMarkdown(options) {
   return lines.join('\n')
 }
 
+/** Read the old Session's current title without making the title service mandatory. */
+function currentSessionTitle(ctx, session) {
+  const service = serviceOf(ctx, 'sessionTitle')
+  if (service === undefined || typeof service.get !== 'function') return undefined
+  try {
+    const snapshot = service.get(session)
+    return typeof snapshot?.title === 'string' ? snapshot.title : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Compact handoff prose into one short, usable Session title. */
+function compactSessionTitle(text) {
+  if (typeof text !== 'string') return ''
+  const line = text.split(/\r?\n/).map((part) => part.trim()).find((part) => part !== '') ?? ''
+  return line.replace(/^#+\s*/, '').replace(/^[-*]\s+/, '').replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * Pick a meaningful title for the fresh Session. Prefer the title the user
+ * already knows from the old Session, so the sidebar keeps the task name
+ * instead of the takeover prompt's first line. Older generic titles are
+ * skipped in favour of the handoff goal, summary, or next instruction.
+ */
+function chooseFreshSessionTitle(options) {
+  const { sourceTitle, goal, summary, nextPrompt, language } = options
+  const suffix = language === 'en' ? ' (continued)' : '（续）'
+  const maxChars = language === 'en' ? 64 : 32
+  const candidates = [sourceTitle, goal, summary, nextPrompt]
+  for (const raw of candidates) {
+    const compact = compactSessionTitle(raw)
+    if (compact === '' || GENERIC_HANDOFF_TITLE_RE.test(compact)) continue
+    const shortened = Array.from(compact).slice(0, maxChars).join('')
+    return shortened.endsWith(suffix) ? shortened : `${shortened}${suffix}`
+  }
+  return undefined
+}
+
+/** Rename the fresh Session through the supported Host surface, if one exists. */
+async function applyFreshSessionTitle(ctx, sessionController, sessionId, title) {
+  if (title === undefined || title === '') return undefined
+  try {
+    if (typeof sessionController.rename === 'function') {
+      const accepted = await sessionController.rename({ sessionId, title })
+      return typeof accepted?.title === 'string' ? accepted.title : title
+    }
+    // DSH 0.2.x builds may expose the live Session store and title service but
+    // no Controller rename method; use them when available.
+    const sessions = serviceOf(ctx, 'sessions')
+    const titleService = serviceOf(ctx, 'sessionTitle')
+    const live = typeof sessions?.get === 'function' ? sessions.get(sessionId) : undefined
+    if (live !== undefined && typeof titleService?.rename === 'function') {
+      const snapshot = titleService.rename(live, title)
+      return typeof snapshot?.title === 'string' ? snapshot.title : title
+    }
+  } catch (error) {
+    ctx.logger?.warn?.(`session_handoff could not title the fresh Session: ${String(error)}`)
+  }
+  return undefined
+}
+
 /** Build the first user message for the fresh Session. */
 function buildContinuationPrompt(options) {
-  const { handoffPath, summary, nextPrompt, config, transcriptPath, subagents } = options
+  const { handoffPath, title, summary, nextPrompt, config, transcriptPath, subagents } = options
+  const taskLine = typeof title === 'string' && title.trim() !== ''
+    ? (config.language === 'en' ? `Task to continue: ${title.trim()}\n\n` : `接手任务：${title.trim()}\n\n`)
+    : ''
   const transcriptNote = typeof transcriptPath === 'string' && transcriptPath !== ''
     ? (config.language === 'en'
       ? `\n\nIf a detail is missing from the handoff document, search the full transcript on demand (do not load it whole):\n${transcriptPath}`
@@ -730,7 +798,7 @@ function buildContinuationPrompt(options) {
     : ''
   const takeoverNote = subagentTakeoverText(subagents, config)
   if (config.language === 'en') {
-    return `You are taking over a session through a handoff.
+    return `${taskLine}You are taking over a session through a handoff.
 
 Read the handoff document first:
 ${handoffPath}
@@ -747,7 +815,7 @@ Requirements:
 Continuation prompt:
 ${nextPrompt}`
   }
-  return `你正在接手一个已经交接的会话。
+  return `${taskLine}你正在接手一个已经交接的会话。
 
 请先阅读交接文档：
 ${handoffPath}
@@ -1110,6 +1178,14 @@ async function performHandoff(options) {
     reason: typeof args.reason === 'string' ? args.reason : undefined,
     nextPrompt,
   }
+  const sourceTitle = currentSessionTitle(ctx, session)
+  const freshTitle = chooseFreshSessionTitle({
+    sourceTitle,
+    goal: normalized.goal,
+    summary: normalized.summary,
+    nextPrompt: normalized.nextPrompt,
+    language: config.language,
+  })
 
   const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
   const previousHandoff = await findExistingHandoff(directory, session.id, labels)
@@ -1216,8 +1292,11 @@ async function performHandoff(options) {
     ctx.logger?.warn?.(`session_handoff could not record the new Session id in the handoff document: ${String(error)}`)
   }
 
+  const appliedTitle = await applyFreshSessionTitle(ctx, sessionController, created.sessionId, freshTitle)
+
   const continuation = buildContinuationPrompt({
     handoffPath,
+    title: appliedTitle ?? freshTitle,
     summary: normalized.summary,
     nextPrompt: normalized.nextPrompt,
     config,
@@ -1243,6 +1322,7 @@ async function performHandoff(options) {
   const message = [
     'Handoff complete. A fresh Session is running.',
     `- New Session: ${created.sessionId}`,
+    ...(appliedTitle !== undefined ? [`- Session title: ${appliedTitle}`] : []),
     ...(presetDropped ? [`- Preset: ${preset} is not available in this profile, so the new Session uses the default preset`] : []),
     ...(attachNote ? [attachNote] : []),
     ...(recordedId !== undefined && previousTarget?.durable === false ? [`- Replaced: ${recordedId} (${previousTarget.reason})`] : []),

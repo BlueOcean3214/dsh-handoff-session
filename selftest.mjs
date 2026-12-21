@@ -14,6 +14,8 @@ let policySection
 let concluded = false
 let createdRequest
 let promptedRequest
+let sourceTitle = '培训、干部模块开发'
+const renamedRequests = []
 // Two independent facts, exactly like the Host: an Agent can stay attached to
 // this process after its stored log directory was deleted.
 const liveSessions = new Set()
@@ -165,6 +167,12 @@ const ctx = {
       return persistedSessions.has(sessionId) ? { header: { id: sessionId }, revision: 'r1' } : undefined
     },
   },
+  sessionTitle: {
+    get(target) {
+      if (target.id === 'old-session-1' && sourceTitle !== undefined) return { title: sourceTitle }
+      return undefined
+    },
+  },
   get(name) {
     if (name === 'sessionQuery' && queryAvailable) return ctx.sessionQuery
     if (name === 'sessionPersistence' && persistenceAvailable) return ctx.sessionPersistence
@@ -200,6 +208,10 @@ const ctx = {
       assert.equal(signal.aborted, false)
       promptedRequest = request
       return { accepted: true }
+    },
+    async rename(request) {
+      renamedRequests.push(request)
+      return { title: request.title, seq: 1 }
     },
   },
 }
@@ -292,6 +304,8 @@ assert.equal(createdRequest.agentPreset, 'desktop')
 assert.equal(promptedRequest.sessionId, 'new-session-1')
 assert.equal(promptedRequest.mode, 'queue')
 assert.ok(promptedRequest.requestId)
+assert.deepEqual(renamedRequests[0], { sessionId: 'new-session-1', title: '培训、干部模块开发（续）' })
+assert.match(promptedRequest.content[0].text, /接手任务：培训、干部模块开发（续）/)
 assert.match(promptedRequest.content[0].text, /请先阅读交接文档/)
 assert.match(promptedRequest.content[0].text, /完整转录/)
 assert.match(promptedRequest.content[0].text, /Install the bundle/)
@@ -341,12 +355,14 @@ assert.equal(again.newSessionId, 'new-session-1')
 assert.deepEqual(again.subagents, { available: false, total: 0, running: 0, interrupted: 0, takeover: 0, omitted: 0 })
 
 // forceNew bypasses reuse even when the recorded Session is still durable.
+sourceTitle = '你正在接手一个已经交接的会'
 const forced = await tool.execute(
   { summary: 'forced', nextPrompt: 'forced', forceNew: true },
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(forced.status, 'created')
 assert.equal(forced.newSessionId, 'new-session-2')
+assert.equal(renamedRequests.at(-1).title, 'forced（续）', 'generic takeover title yields to the handoff summary')
 
 // The regression this version fixes: the stored log of the recorded Session is
 // deleted while its Agent stays attached to the process. Reuse would strand the
