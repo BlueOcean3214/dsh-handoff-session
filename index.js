@@ -53,6 +53,9 @@ const DEFAULTS = Object.freeze({
   // Client may override it per browser from its own editor.
   handoffPrompt: '',
   concludeTurn: true,
+  // Automatic handoff policy: when false the model is told not to call
+  // session_handoff on its own; /handoff and the panel button still work.
+  autoHandoff: true,
   autoOpenNewSession: true,
   transcript: true,
   transcriptMaxChars: 120000,
@@ -202,6 +205,7 @@ function normalizeConfig(raw) {
     language: String(input.language ?? DEFAULTS.language).toLowerCase().startsWith('en') ? 'en' : 'zh',
     handoffPrompt: typeof input.handoffPrompt === 'string' ? input.handoffPrompt.trim().slice(0, HANDOFF_PROMPT_MAX) : DEFAULTS.handoffPrompt,
     concludeTurn: input.concludeTurn !== false,
+    autoHandoff: input.autoHandoff !== false,
     autoOpenNewSession: input.autoOpenNewSession !== false,
     transcript: input.transcript !== false,
     transcriptMaxChars: clamp(finite(input.transcriptMaxChars, DEFAULTS.transcriptMaxChars), 10000, 2000000),
@@ -277,7 +281,9 @@ function pressureText(state, assessment, config) {
   }
 
   const lines = [`<session-pressure ${attributes.join(' ')}>`, `level: ${assessment.level}`]
-  if (state.handoffSucceeded) {
+  if (!config.autoHandoff) {
+    lines.push('handoff: automatic handoff is disabled (autoHandoff: false). Do not call session_handoff on your own; only call it when the user explicitly asks to hand off.')
+  } else if (state.handoffSucceeded) {
     lines.push('handoff: already completed in this session; do not call session_handoff again.')
   } else if (state.handoffPending.length > 0) {
     lines.push('handoff: a session_handoff call is already pending; do not start another.')
@@ -298,6 +304,11 @@ function pressureText(state, assessment, config) {
 
 /** Static policy section shown in every system prompt. */
 function policyText(config) {
+  if (!config.autoHandoff) {
+    return `## Session longevity and handoff
+
+Automatic handoff is currently disabled by configuration (\`autoHandoff: false\`). Do not call \`session_handoff\` on your own, even when the pressure level is \`recommended\` or \`urgent\`. Only call it when the user explicitly runs \`/handoff\` or asks you to hand off; the panel's “现在交接” button sends such a request.`
+  }
   return `## Session longevity and handoff
 
 Long sessions accumulate context and degrade reasoning quality. The host publishes a \`<session-pressure>\` block with the current turn, step, context usage, and a level: \`low\`, \`watch\`, \`recommended\`, or \`urgent\`.

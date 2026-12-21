@@ -30,6 +30,9 @@
         handoffPrompt: ''
         # End the old turn right after a successful handoff.
         concludeTurn: true
+        # Automatic handoff policy. false = never hand off by itself; only
+        # manual /handoff or the panel's "现在交接" button triggers a handoff.
+        autoHandoff: true
         # Let the Client half switch to the fresh Session automatically.
         autoOpenNewSession: true
         # Also export a searchable transcript sidecar next to the handoff doc.

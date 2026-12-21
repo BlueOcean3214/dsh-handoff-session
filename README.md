@@ -55,6 +55,7 @@ npm install -g dsh-handoff-session
 | `language` | `zh` | 交接文档与提示语言（`zh` / `en`） |
 | `handoffPrompt` | 空 | 自定义「现在交接」提示词模板；留空用内置文案，占位符 `{level}` `{pct}` `{turn}` `{step}` |
 | `concludeTurn` | true | 交接成功后结束旧 turn |
+| `autoHandoff` | true | false 时禁止模型自动交接，只允许 `/handoff` 或面板按钮手动触发 |
 | `autoOpenNewSession` | true | 交接成功后自动切到新会话 |
 | `transcript` | true | 另存可搜索的完整转录 sidecar |
 | `transcriptMaxChars` | 120000 | 转录字符上限，超出折掉中间 |
