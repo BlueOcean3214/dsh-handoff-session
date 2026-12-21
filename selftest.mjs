@@ -16,6 +16,7 @@ let createdRequest
 let promptedRequest
 let sourceTitle = '培训、干部模块开发'
 const renamedRequests = []
+const sessionTitles = new Map()
 // Two independent facts, exactly like the Host: an Agent can stay attached to
 // this process after its stored log directory was deleted.
 const liveSessions = new Set()
@@ -161,6 +162,11 @@ const ctx = {
       if (subagentReadFails && sessionId === 'child-failed') throw new Error('corrupt subagent log')
       return { session: { id: sessionId }, inheritedEventCount: 0, events: subagentLogs[sessionId] ?? [] }
     },
+    async readTitleSnapshots(ids) {
+      return ids.map((sessionId) => sessionTitles.has(sessionId)
+        ? { sessionId, status: 'fulfilled', value: { session: { id: sessionId }, title: { title: sessionTitles.get(sessionId) } } }
+        : { sessionId, status: 'fulfilled', value: { session: { id: sessionId } } })
+    },
   },
   sessionPersistence: {
     async stat(sessionId) {
@@ -211,6 +217,7 @@ const ctx = {
     },
     async rename(request) {
       renamedRequests.push(request)
+      sessionTitles.set(request.sessionId, request.title)
       return { title: request.title, seq: 1 }
     },
   },
@@ -304,8 +311,8 @@ assert.equal(createdRequest.agentPreset, 'desktop')
 assert.equal(promptedRequest.sessionId, 'new-session-1')
 assert.equal(promptedRequest.mode, 'queue')
 assert.ok(promptedRequest.requestId)
-assert.deepEqual(renamedRequests[0], { sessionId: 'new-session-1', title: '培训、干部模块开发（续）' })
-assert.match(promptedRequest.content[0].text, /接手任务：培训、干部模块开发（续）/)
+assert.deepEqual(renamedRequests[0], { sessionId: 'new-session-1', title: '培训、干部模块开发（续 1）' })
+assert.match(promptedRequest.content[0].text, /接手任务：培训、干部模块开发（续 1）/)
 assert.match(promptedRequest.content[0].text, /请先阅读交接文档/)
 assert.match(promptedRequest.content[0].text, /完整转录/)
 assert.match(promptedRequest.content[0].text, /Install the bundle/)
@@ -362,7 +369,7 @@ const forced = await tool.execute(
 )
 assert.equal(forced.status, 'created')
 assert.equal(forced.newSessionId, 'new-session-2')
-assert.equal(renamedRequests.at(-1).title, 'forced（续）', 'generic takeover title yields to the handoff summary')
+assert.equal(renamedRequests.at(-1).title, 'forced（续 1）', 'generic takeover title yields to the handoff summary')
 
 // The regression this version fixes: the stored log of the recorded Session is
 // deleted while its Agent stays attached to the process. Reuse would strand the
@@ -598,6 +605,17 @@ workspaces.pop()
   assert.match(legacyText, /step="677"/)
   assert.ok(registryReads > 0, 'legacy registry stateOf was read')
 }
+
+// A repeated handoff from the same task gets the next number, never a duplicate.
+queryAvailable = true
+persistenceAvailable = true
+sourceTitle = '培训、干部模块开发（续 1）'
+const numbered = await tool.execute(
+  { summary: 'numbered', nextPrompt: 'numbered', forceNew: true },
+  { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(numbered.status, 'created')
+assert.equal(renamedRequests.at(-1).title, '培训、干部模块开发（续 2）')
 
 for (const dispose of cleanup.reverse()) dispose?.()
 await rm(temp, { recursive: true, force: true })

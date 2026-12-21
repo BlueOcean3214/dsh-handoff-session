@@ -25,6 +25,9 @@ const TOOL_NAME = 'session_handoff'
 /** Titles copied from an older handoff prompt are not useful Session names. */
 const GENERIC_HANDOFF_TITLE_RE = /^(?:你正在接手一个已经交接的会|You are taking over a session through a handoff)/i
 
+/** A previous continuation marker is stripped before assigning a fresh number. */
+const CONTINUATION_SUFFIX_RE = /(?:\s*[（(](?:续|continued)(?:\s*\d+)?[）)])\s*$/i
+
 const DEFAULTS = Object.freeze({
   turnsWatch: 10,
   turnsSoft: 20,
@@ -742,6 +745,63 @@ function compactSessionTitle(text) {
   return line.replace(/^#+\s*/, '').replace(/^[-*]\s+/, '').replace(/\s+/g, ' ').trim()
 }
 
+/** Read all visible Session titles so a handoff number never collides. */
+async function collectExistingSessionTitles(ctx) {
+  const titles = new Set()
+  const query = serviceOf(ctx, 'sessionQuery')
+  if (query === undefined) return titles
+  let ids = []
+  if (typeof query.listSessions === 'function') {
+    try {
+      const records = await query.listSessions()
+      ids = records
+        .map((record) => record?.header?.id)
+        .filter((id) => typeof id === 'string' && id !== '')
+    } catch (error) {
+      ctx.logger?.warn?.(`session_handoff could not list Sessions for title numbering: ${String(error)}`)
+      return titles
+    }
+  }
+  if (ids.length === 0) return titles
+  if (typeof query.readTitleSnapshots === 'function') {
+    try {
+      const snapshots = await query.readTitleSnapshots(ids)
+      for (const result of snapshots) {
+        const title = result?.status === 'fulfilled' ? result.value?.title?.title : undefined
+        if (typeof title === 'string' && title !== '') titles.add(title)
+      }
+      return titles
+    } catch {
+      // Fall through to the single-session APIs of older DSH builds.
+    }
+  }
+  for (const id of ids) {
+    try {
+      if (typeof query.readTitle === 'function') {
+        const snapshot = await query.readTitle(id)
+        if (typeof snapshot?.title === 'string' && snapshot.title !== '') {
+          titles.add(snapshot.title)
+          continue
+        }
+      }
+      if (typeof query.readSession === 'function') {
+        const read = await query.readSession(id)
+        const events = Array.isArray(read?.events) ? read.events : []
+        for (let index = events.length - 1; index >= 0; index -= 1) {
+          const event = events[index]
+          if (event?.type === 'session/title' && typeof event.data?.title === 'string') {
+            titles.add(event.data.title)
+            break
+          }
+        }
+      }
+    } catch {
+      // One unreadable Session must not stop title selection.
+    }
+  }
+  return titles
+}
+
 /**
  * Pick a meaningful title for the fresh Session. Prefer the title the user
  * already knows from the old Session, so the sidebar keeps the task name
@@ -749,15 +809,19 @@ function compactSessionTitle(text) {
  * skipped in favour of the handoff goal, summary, or next instruction.
  */
 function chooseFreshSessionTitle(options) {
-  const { sourceTitle, goal, summary, nextPrompt, language } = options
-  const suffix = language === 'en' ? ' (continued)' : '（续）'
+  const { sourceTitle, goal, summary, nextPrompt, language, existingTitles } = options
   const maxChars = language === 'en' ? 64 : 32
+  const knownTitles = existingTitles instanceof Set ? existingTitles : new Set()
   const candidates = [sourceTitle, goal, summary, nextPrompt]
   for (const raw of candidates) {
-    const compact = compactSessionTitle(raw)
+    const compact = compactSessionTitle(raw).replace(CONTINUATION_SUFFIX_RE, '').trim()
     if (compact === '' || GENERIC_HANDOFF_TITLE_RE.test(compact)) continue
     const shortened = Array.from(compact).slice(0, maxChars).join('')
-    return shortened.endsWith(suffix) ? shortened : `${shortened}${suffix}`
+    for (let number = 1; number <= 100000; number += 1) {
+      const suffix = language === 'en' ? ` (continued ${number})` : `（续 ${number}）`
+      const title = `${shortened}${suffix}`
+      if (!knownTitles.has(title)) return title
+    }
   }
   return undefined
 }
@@ -1179,12 +1243,14 @@ async function performHandoff(options) {
     nextPrompt,
   }
   const sourceTitle = currentSessionTitle(ctx, session)
+  const existingTitles = await collectExistingSessionTitles(ctx)
   const freshTitle = chooseFreshSessionTitle({
     sourceTitle,
     goal: normalized.goal,
     summary: normalized.summary,
     nextPrompt: normalized.nextPrompt,
     language: config.language,
+    existingTitles,
   })
 
   const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
