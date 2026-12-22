@@ -21,6 +21,7 @@
   },
   "files": [
     "index.js",
+    "session-thresholds.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",
@@ -31,6 +32,13 @@
     "README.md",
     "market/index.json"
   ],
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
+  },
+  "scripts": {
+    "test": "node selftest.mjs && node client-selftest.mjs && node threshold-client-selftest.mjs && node --test tests/session-thresholds.test.mjs",
+    "test:runtime": "node --test tests/runtime-settings.test.mjs"
+  },
   "publishConfig": {
     "access": "public"
   },

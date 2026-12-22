@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from './index.js'
+import { apply, Config } from './index.js'
+import { THRESHOLD_COMMAND, THRESHOLD_FIELDS } from './session-thresholds.js'
 
 const temp = await mkdtemp(join(tmpdir(), 'session-handoff-test-'))
 const cleanup = []
@@ -10,6 +11,7 @@ const cleanup = []
 let projection
 let tool
 let command
+const commands = new Map()
 const selectedModels = []
 let pressureContext
 let policySection
@@ -38,6 +40,7 @@ const workspaces = []
 const workspaceMembers = new Map()
 
 const state = {
+  sessionId: 'old-session-1',
   turn: 22,
   step: 677,
   contextWindow: 128000,
@@ -51,7 +54,7 @@ const state = {
 
 const session = {
   id: 'old-session-1',
-  header: { version: 1, createdAt: Date.now(), cwd: temp, isSeeded: false, agentPreset: 'desktop' },
+  header: { version: 1, id: 'old-session-1', createdAt: Date.now(), cwd: temp, isSeeded: false, agentPreset: 'desktop' },
   snapshotEvents() {
     return [
       { type: 'turn/start', data: { turn: 1 } },
@@ -106,6 +109,7 @@ const subagents = {
 }
 
 const ctx = {
+  fiber: { entry: { options: { id: 'handoff-selftest' } } },
   effect(setup) {
     const disposer = setup()
     cleanup.push(disposer)
@@ -234,7 +238,8 @@ const ctx = {
   },
   commands: {
     register(definition) {
-      command = definition
+      commands.set(definition.name, definition)
+      if (definition.name === 'handoff') command = definition
       return () => {}
     },
   },
@@ -248,11 +253,36 @@ const ctx = {
   },
 }
 
-await apply(ctx, {})
+const configResult = Config['~standard'].validate({ autoHandoff: true, language: 'en', handoffPrompt: 'Keep going' })
+assert.equal(configResult.issues, undefined, 'Config accepts defaults and ordinary upstream options')
+assert.equal(configResult.value.language, 'en', 'ordinary options survive Config validation')
+assert.equal(configResult.value.handoffPrompt, 'Keep going')
+for (const key of THRESHOLD_FIELDS) assert.equal(typeof configResult.value[key].get, 'function', `${key} is volatile`)
+for (const metric of ['turns', 'steps', 'context', 'contextTokens']) {
+  const unordered = Config['~standard'].validate({ [metric + 'Watch']: metric === 'context' ? 0.9 : 1000000 })
+  assert.ok(unordered.issues, `${metric} cross-field ordering is validated`)
+}
+for (const invalid of [{ turnsEnabled: 'false' }, { contextTokensSoft: 1.5 }, { coldCacheBoost: 4.1 }]) {
+  assert.ok(Config['~standard'].validate(invalid).issues, `Config rejects ${JSON.stringify(invalid)}`)
+}
+// Every numeric volatile leaf rejects -0 explicitly (JSON.stringify would hide
+// the sign, so validate with a baseline that keeps tier ordering valid).
+for (const key of THRESHOLD_FIELDS.filter(key => key !== 'turnsEnabled')) {
+  const zeroThresholds = Object.fromEntries(THRESHOLD_FIELDS.map(field => [field, field === 'turnsEnabled' ? true : 0]))
+  zeroThresholds[key] = -0
+  const rejectedNegativeZero = Config['~standard'].validate(zeroThresholds)
+  assert.ok(rejectedNegativeZero.issues, `Config rejects negative zero for ${key}`)
+  assert.deepEqual(rejectedNegativeZero.issues[0].path, [key])
+  assert.match(rejectedNegativeZero.issues[0].message, /negative zero/)
+}
+const liveValues = Object.fromEntries(THRESHOLD_FIELDS.map(key => [key, configResult.value[key].get()]))
+const liveConfig = Object.fromEntries(THRESHOLD_FIELDS.map(key => [key, { get: () => liveValues[key] }]))
+await apply(ctx, liveConfig)
 assert.ok(projection, 'projection registered')
 assert.ok(tool, 'tool registered')
 assert.ok(command, 'handoff command registered')
 assert.equal(command.name, 'handoff')
+assert.ok(commands.has(THRESHOLD_COMMAND), 'scoped threshold command registered alongside /handoff')
 assert.ok(policySection, 'policy section registered')
 assert.ok(pressureContext, 'pressure context registered')
 assert.equal(tool.name, 'session_handoff')
@@ -307,7 +337,46 @@ assert.match(pressure, /cache_read="98%"/)
 
 const policy = policySection.text
 assert.match(policy, /session_handoff/)
-assert.match(policy, /recommended at turn 20/)
+assert.match(policy, /current thresholds in the latest/)
+assert.doesNotMatch(policy, /recommended at turn 20|100\.0k tokens/, 'static policy contains no stale thresholds')
+
+// Volatile edits affect the projection and every fresh runtime-context read without
+// reactivation. Turning off turns never turns off step, ratio, or token pressure.
+const savedValues = { ...liveValues }
+liveValues.turnsEnabled = false
+liveValues.stepsWatch = 1000
+liveValues.stepsSoft = 2000
+liveValues.stepsUrgent = 3000
+assert.match(pressureContext.text({ session }), /turn signal: disabled/)
+assert.match(pressureContext.text({ session }), /level: low/)
+const disabledTurnView = projection.wire.view(state)
+assert.equal(disabledTurnView.metrics[0].enabled, false)
+assert.equal(disabledTurnView.metrics[0].level, 'low')
+assert.equal(disabledTurnView.settingsNs, 'handoff-selftest')
+assert.equal(disabledTurnView.sessionId, session.id)
+assert.deepEqual(disabledTurnView.sessionThresholds.effective, liveValues)
+assert.equal(disabledTurnView.sessionThresholds.version, 1)
+assert.match(pressureContext.text({ scope: { session } }), /level: low/)
+liveValues.contextTokensWatch = 10000
+liveValues.contextTokensSoft = 20000
+liveValues.contextTokensUrgent = 30000
+assert.equal(projection.wire.view(state).tokenLevel, 'urgent')
+assert.match(pressureContext.text({ session }), /level: urgent/)
+Object.assign(liveValues, savedValues)
+// A reference changed after initial validation is defended again at read time.
+liveValues.turnsWatch = -0
+assert.equal(Object.is(projection.wire.view(state).metrics[0].watch, -0), false)
+assert.equal(projection.wire.view(state).metrics[0].watch, 0)
+liveValues.turnsWatch = savedValues.turnsWatch
+
+// Native command/done is the sole threshold mutation publication pulse.
+const mutation = { kind: 'success', text: JSON.stringify({ ok: true,
+  marker: 'dsh-handoff-session/thresholds', action: 'set' }) }
+assert.notEqual(projection.apply(folded, { type: 'command/done', data: mutation }), folded)
+assert.equal(projection.apply(folded, { type: 'command/done', data: { ...mutation, kind: 'error' } }), folded)
+assert.equal(projection.apply(folded, { type: 'command/done', data: { kind: 'success', text: 'ordinary handoff' } }), folded)
+const thresholdCommand = commands.get(THRESHOLD_COMMAND)
+assert.equal((await thresholdCommand.handler({ agent: { session }, rawInput: 'not JSON' })).kind, 'error')
 
 // Adaptive thresholds: absolute token count and a cold-cache boost, not only a
 // window-relative percentage. A small ratio in a huge window still warns once
@@ -342,6 +411,31 @@ assert.match(coldPressureText, /cold cache/)
 if (savedCache.lastCacheHit === undefined) delete state.lastCacheHit
 else state.lastCacheHit = savedCache.lastCacheHit
 state.lastInputTokens = savedCache.lastInputTokens
+
+// Preserve fractional thresholds in the model-facing prompt and keep the
+// actual ratio, cold hit, and boosted ratio consistent with exact assessment.
+const precisionState = { ...state }
+const precisionValues = { ...liveValues }
+Object.assign(liveValues, { turnsEnabled: false,
+  stepsWatch: 1000, stepsSoft: 2000, stepsUrgent: 3000,
+  contextWatch: 0.50125, contextSoft: 0.6025, contextUrgent: 0.85675,
+  contextTokensWatch: 200000, contextTokensSoft: 300000, contextTokensUrgent: 400000,
+  coldCacheBoost: 0.5 })
+Object.assign(state, { contextWindow: 10000, lastInputTokens: 6025, lastCacheHit: 1 })
+const preciseText = pressureContext.text({ session })
+assert.match(preciseText, /context="60\.25%"/)
+assert.match(preciseText, /signals: context 60\.25% /)
+assert.match(preciseText, /context>=50\.125%/)
+assert.match(preciseText, /context>=60\.25%/)
+assert.match(preciseText, /context>=85\.675%/)
+assert.match(preciseText, /level: recommended/)
+assert.equal(projection.wire.view(state).ratio, 0.6025)
+Object.assign(state, { lastInputTokens: 5000, lastCacheHit: 0.625 })
+assert.match(pressureContext.text({ session }), /cold cache 62\.5% hit; effective context 59\.375%/)
+assert.equal(projection.wire.view(state).effectiveRatio, 0.59375)
+Object.assign(state, precisionState)
+if (precisionState.lastCacheHit === undefined) delete state.lastCacheHit
+Object.assign(liveValues, precisionValues)
 
 // Model catalog and the /handoff command are exposed through ctx services.
 await new Promise((resolve) => setTimeout(resolve, 0))
@@ -731,7 +825,7 @@ assert.ok(selectedModels.some((entry) =>
 // continuation instruction.
 const session2 = {
   id: 'old-session-2',
-  header: { ...session.header },
+  header: { ...session.header, id: 'old-session-2' },
   snapshotEvents: () => session.snapshotEvents(),
 }
 const commandResult = await command.handler({
@@ -749,6 +843,29 @@ const subagentCommand = await command.handler({
 })
 assert.equal(subagentCommand.kind, 'error')
 assert.match(subagentCommand.text, /subagent/)
+
+// autoHandoff:false remains an ordinary option, reflected in both policy and
+// dynamic pressure, while manual /handoff and the tool remain registered.
+{
+  let disabledPolicy, disabledPressure
+  const manualCommands = []
+  const manual = {
+    ...ctx,
+    systemPrompt: {
+      section: definition => { disabledPolicy = definition; return () => {} },
+      context: definition => { disabledPressure = definition; return () => {} },
+    },
+    commands: { register: definition => { manualCommands.push(definition.name); return () => {} } },
+    get(name) { return manual[name] },
+  }
+  const manualConfig = Config['~standard'].validate({ autoHandoff: false }).value
+  assert.equal(manualConfig.autoHandoff, false)
+  await apply(manual, manualConfig)
+  assert.match(disabledPolicy.text, /autoHandoff: false/)
+  assert.match(disabledPressure.text({ session }), /automatic handoff is disabled/)
+  assert.ok(manualCommands.includes('handoff'))
+  assert.ok(manualCommands.includes(THRESHOLD_COMMAND))
+}
 
 for (const dispose of cleanup.reverse()) dispose?.()
 await rm(temp, { recursive: true, force: true })

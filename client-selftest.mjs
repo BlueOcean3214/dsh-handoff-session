@@ -43,7 +43,7 @@ const React = {
   },
   useState(initial) {
     const forced = stateQueue.shift()
-    return [forced === undefined ? initial : forced, () => {}]
+    return [forced === undefined ? (typeof initial === 'function' ? initial() : initial) : forced, () => {}]
   },
   useEffect() {},
   useRef(value) {
@@ -51,6 +51,9 @@ const React = {
   },
   useCallback(fn) {
     return fn
+  },
+  useId() {
+    return 'client-smoke-field'
   },
 }
 

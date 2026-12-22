@@ -7,6 +7,8 @@
         turnsWatch: 10
         turnsSoft: 20
         turnsUrgent: 30
+        # false keeps the turn count visible but excludes it from pressure.
+        turnsEnabled: true
         stepsWatch: 250
         stepsSoft: 500
         stepsUrgent: 900

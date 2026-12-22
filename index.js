@@ -18,6 +18,8 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
+import Schema from '@deepseek-ai/schemastery'
+import { createSessionThresholds, isThresholdMutation, THRESHOLD_COMMAND } from './session-thresholds.js'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
@@ -38,6 +40,8 @@ const DEFAULTS = Object.freeze({
   contextWatch: 0.4,
   contextSoft: 0.6,
   contextUrgent: 0.85,
+  // Disabling the turn signal leaves the count visible but excludes it from pressure.
+  turnsEnabled: true,
   // Absolute token thresholds let a large-window model (1M context) still hand
   // off before attention degrades, while a small-window model keeps its ratio
   // thresholds. A cold prompt cache (last request's cache hit below 1) tightens
@@ -66,6 +70,42 @@ const DEFAULTS = Object.freeze({
   subagentMaxItems: 8,
   subagentChars: 900,
 })
+
+const METRICS = ['turns', 'steps', 'context', 'contextTokens']
+const TIERS = ['Watch', 'Soft', 'Urgent']
+const numericThresholdKeys = [...METRICS.flatMap(metric => TIERS.map(tier => metric + tier)), 'coldCacheBoost']
+const thresholdFields = Object.fromEntries(METRICS.flatMap(metric => TIERS.map(tier => {
+  const key = metric + tier
+  const range = metric === 'context' ? Schema.number().min(0).max(1) : Schema.natural().max(Number.MAX_SAFE_INTEGER)
+  return [key, range.default(DEFAULTS[key]).volatile()]
+})))
+thresholdFields.turnsEnabled = Schema.boolean().default(DEFAULTS.turnsEnabled).volatile()
+thresholdFields.coldCacheBoost = Schema.number().min(0).max(4).default(DEFAULTS.coldCacheBoost).volatile()
+
+// Keep the object and its volatile leaves visible to the Settings form projector.
+// A root transform would hide those paths on supported DSH releases.
+export const Config = Schema.object(thresholdFields)
+const standard = Config['~standard']
+Object.defineProperty(Config, '~standard', { value: {
+  ...standard,
+  validate(raw) {
+    const result = standard.validate(raw)
+    if (result.issues) return result
+    for (const key of numericThresholdKeys) {
+      const value = result.value[key].get()
+      if (Object.is(value, -0)) return { issues: [{
+        path: [key], message: `${key} must not be negative zero; use 0`,
+      }] }
+    }
+    for (const metric of METRICS) {
+      const [watch, soft, urgent] = TIERS.map(tier => result.value[metric + tier].get())
+      if (!(watch <= soft && soft <= urgent)) return { issues: [{
+        path: [metric + 'Soft'], message: `${metric} thresholds must satisfy Watch <= Soft <= Urgent`,
+      }] }
+    }
+    return result
+  },
+} })
 
 const SUBAGENT_MODES = new Set(['off', 'keep', 'interrupt'])
 
@@ -168,39 +208,23 @@ function clamp(value, minimum, maximum) {
   return Math.min(maximum, Math.max(minimum, value))
 }
 
-/** Normalize the bundle config once; patch rows may be partial or absent. */
-function normalizeConfig(raw) {
+/** The Loader updates volatile references in place; take one complete assessment snapshot. */
+function readThresholds(raw) {
+  return Object.fromEntries(Object.keys(thresholdFields).map(key => {
+    const field = raw?.[key]
+    const value = typeof field?.get === 'function' ? field.get() : field ?? DEFAULTS[key]
+    // Keep even a mutated/legacy volatile reference inside the remote JSON contract.
+    return [key, Object.is(value, -0) ? 0 : value]
+  }))
+}
+
+/** Ordinary options retain the upstream normalization and plugin restart lifecycle. */
+function normalizeOptions(raw) {
   const input = raw !== null && typeof raw === 'object' ? raw : {}
-  const turnsWatch = Math.max(0, finite(input.turnsWatch, DEFAULTS.turnsWatch))
-  const turnsSoft = Math.max(turnsWatch, finite(input.turnsSoft, DEFAULTS.turnsSoft))
-  const turnsUrgent = Math.max(turnsSoft, finite(input.turnsUrgent, DEFAULTS.turnsUrgent))
-  const stepsWatch = Math.max(0, finite(input.stepsWatch, DEFAULTS.stepsWatch))
-  const stepsSoft = Math.max(stepsWatch, finite(input.stepsSoft, DEFAULTS.stepsSoft))
-  const stepsUrgent = Math.max(stepsSoft, finite(input.stepsUrgent, DEFAULTS.stepsUrgent))
-  const contextWatch = clamp(finite(input.contextWatch, DEFAULTS.contextWatch), 0, 1)
-  const contextSoft = clamp(Math.max(contextWatch, finite(input.contextSoft, DEFAULTS.contextSoft)), 0, 1)
-  const contextUrgent = clamp(Math.max(contextSoft, finite(input.contextUrgent, DEFAULTS.contextUrgent)), 0, 1)
-  const contextTokensWatch = Math.max(0, finite(input.contextTokensWatch, DEFAULTS.contextTokensWatch))
-  const contextTokensSoft = Math.max(contextTokensWatch, finite(input.contextTokensSoft, DEFAULTS.contextTokensSoft))
-  const contextTokensUrgent = Math.max(contextTokensSoft, finite(input.contextTokensUrgent, DEFAULTS.contextTokensUrgent))
-  const coldCacheBoost = clamp(finite(input.coldCacheBoost, DEFAULTS.coldCacheBoost), 0, 4)
   const subagentMode = SUBAGENT_MODES.has(String(input.subagents ?? '').toLowerCase())
     ? String(input.subagents).toLowerCase()
     : DEFAULTS.subagents
   return {
-    turnsWatch,
-    turnsSoft,
-    turnsUrgent,
-    stepsWatch,
-    stepsSoft,
-    stepsUrgent,
-    contextWatch,
-    contextSoft,
-    contextUrgent,
-    contextTokensWatch,
-    contextTokensSoft,
-    contextTokensUrgent,
-    coldCacheBoost,
     handoffDir: typeof input.handoffDir === 'string' && input.handoffDir.trim() !== '' ? input.handoffDir.trim() : DEFAULTS.handoffDir,
     language: String(input.language ?? DEFAULTS.language).toLowerCase().startsWith('en') ? 'en' : 'zh',
     handoffPrompt: typeof input.handoffPrompt === 'string' ? input.handoffPrompt.trim().slice(0, HANDOFF_PROMPT_MAX) : DEFAULTS.handoffPrompt,
@@ -240,6 +264,10 @@ function higherLevel(level, candidate) {
   return LEVEL_RANK[candidate] > LEVEL_RANK[level] ? candidate : level
 }
 
+// Match the saved ratio rather than rounding fractional thresholds in the
+// model-facing prompt. Intl formats the percentage without a lossy * 100 step.
+const pressurePercent = new Intl.NumberFormat('en', { style: 'percent', maximumSignificantDigits: 21, useGrouping: false })
+
 /** Compute the current handoff pressure from the folded Session state. */
 function assess(state, config) {
   const ratio = state.contextWindow > 0 && state.lastInputTokens > 0 ? state.lastInputTokens / state.contextWindow : 0
@@ -247,7 +275,8 @@ function assess(state, config) {
   const cacheHit = tokenCount > 0 ? clamp(Number(state.lastCacheHit ?? 1), 0, 1) : 1
   const coldBoost = 1 + config.coldCacheBoost * (1 - cacheHit)
   const effectiveRatio = ratio * coldBoost
-  const turnLevel = metricLevel(state.turn, config.turnsWatch, config.turnsSoft, config.turnsUrgent)
+  const turnsEnabled = config.turnsEnabled !== false
+  const turnLevel = turnsEnabled ? metricLevel(state.turn, config.turnsWatch, config.turnsSoft, config.turnsUrgent) : 'low'
   const stepLevel = metricLevel(state.step, config.stepsWatch, config.stepsSoft, config.stepsUrgent)
   const ratioLevel = metricLevel(effectiveRatio, config.contextWatch, config.contextSoft, config.contextUrgent)
   const tokenLevel = metricLevel(tokenCount, config.contextTokensWatch, config.contextTokensSoft, config.contextTokensUrgent)
@@ -257,22 +286,21 @@ function assess(state, config) {
   if (turnLevel !== 'low') signals.push(`turn ${state.turn} (${turnLevel})`)
   if (stepLevel !== 'low') signals.push(`step ${state.step} (${stepLevel})`)
   if (contextLevel !== 'low') {
-    signals.push(`context ${Math.round(ratio * 100)}% / ${formatTokens(tokenCount)} tokens (${contextLevel})`)
+    signals.push(`context ${pressurePercent.format(ratio)} / ${formatTokens(tokenCount)} tokens (${contextLevel})`)
   }
   if (ratio > 0 && effectiveRatio > ratio * 1.01) {
-    signals.push(`cold cache ${Math.round(cacheHit * 100)}% hit; effective context ${Math.round(effectiveRatio * 100)}%`)
+    signals.push(`cold cache ${pressurePercent.format(cacheHit)} hit; effective context ${pressurePercent.format(effectiveRatio)}`)
   }
-  return { level, ratio, effectiveRatio, cacheHit, tokenCount, turnLevel, stepLevel, contextLevel, ratioLevel, tokenLevel, signals }
+  return { level, ratio, effectiveRatio, cacheHit, tokenCount, turnsEnabled, turnLevel, stepLevel, contextLevel, ratioLevel, tokenLevel, signals }
 }
 
 /** Build the model-facing pressure block. Empty string means "say nothing". */
 function pressureText(state, assessment, config) {
   if (state === undefined) return ''
-  const percent = Math.round(assessment.ratio * 100)
   const attributes = [
     `turn="${state.turn}"`,
     `step="${state.step}"`,
-    `context="${percent}%"`,
+    `context="${pressurePercent.format(assessment.ratio)}"`,
     `context_tokens="${state.lastInputTokens}${state.contextWindow > 0 ? `/${state.contextWindow}` : ''}"`,
     `cumulative_tokens="${formatTokens(state.totalTokens)}"`,
   ]
@@ -297,7 +325,8 @@ function pressureText(state, assessment, config) {
     lines.push('handoff: not needed yet; keep working.')
   }
   if (assessment.signals.length > 0) lines.push(`signals: ${assessment.signals.join(', ')}`)
-  lines.push(`thresholds: recommended at turn>=${config.turnsSoft}, step>=${config.stepsSoft}, context>=${Math.round(config.contextSoft * 100)}% or ${formatTokens(config.contextTokensSoft)} tokens; urgent at turn>=${config.turnsUrgent}, step>=${config.stepsUrgent}, context>=${Math.round(config.contextUrgent * 100)}% or ${formatTokens(config.contextTokensUrgent)} tokens${config.coldCacheBoost > 0 ? '; a cold prompt cache tightens the effective context ratio' : ''}`)
+  if (!assessment.turnsEnabled) lines.push('turn signal: disabled; turn count is informational only and does not contribute to pressure.')
+  lines.push(`thresholds: watch at ${assessment.turnsEnabled ? `turn>=${config.turnsWatch}, ` : ''}step>=${config.stepsWatch}, context>=${pressurePercent.format(config.contextWatch)} or ${formatTokens(config.contextTokensWatch)} tokens; recommended at ${assessment.turnsEnabled ? `turn>=${config.turnsSoft}, ` : ''}step>=${config.stepsSoft}, context>=${pressurePercent.format(config.contextSoft)} or ${formatTokens(config.contextTokensSoft)} tokens; urgent at ${assessment.turnsEnabled ? `turn>=${config.turnsUrgent}, ` : ''}step>=${config.stepsUrgent}, context>=${pressurePercent.format(config.contextUrgent)} or ${formatTokens(config.contextTokensUrgent)} tokens${config.coldCacheBoost > 0 ? '; a cold prompt cache tightens the effective context ratio' : ''}`)
   lines.push('</session-pressure>')
   return lines.join('\n')
 }
@@ -326,7 +355,7 @@ When the handoff request names a next-Session mode (for example \`agentPreset: "
 
 ${config.subagents === 'off' ? '' : `The handoff also snapshots this Session's subagents into the document. With \`subagents: "${config.subagents}"\`, still-running ones are ${config.subagents === 'interrupt' ? 'interrupted (fire-and-forget) so they stop spending tokens' : 'left running'}; the fresh Session receives a self-contained resume prompt for each unfinished subagent and respawns it with its own \`subagent\` tool. Do not rely on the fresh Session being able to message the old children directly.`}
 
-Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}% / ${formatTokens(config.contextTokensSoft)} tokens; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}% / ${formatTokens(config.contextTokensUrgent)} tokens.${config.coldCacheBoost > 0 ? ' When the last request\'s prompt cache hit rate is low, the effective context ratio is raised so the handoff trigger fires earlier.' : ''}`
+Use the current thresholds in the latest \`<session-pressure>\` block. If its turn signal is marked disabled, treat turn count as informational only; steps and context still determine pressure.`
 }
 
 /** Render a bullet list, preserving multi-line items with indentation. */
@@ -1644,7 +1673,7 @@ function readPressureState(handle, projections, session) {
 }
 
 /** Register the pressure projection. */
-function registerProjection(ctx, config, getPresets, getModels) {
+function registerProjection(ctx, options, sessionThresholds, getPresets, getModels) {
   const projections = serviceOf(ctx, 'sessionProjections')
   if (projections === undefined || typeof projections.register !== 'function') {
     ctx.logger?.warn?.('session-handoff: this DSH build exposes no sessionProjections service; pressure metrics and the panel status stay empty until it returns')
@@ -1652,13 +1681,18 @@ function registerProjection(ctx, config, getPresets, getModels) {
   }
   return projections.register({
     key: PROJECTION_KEY,
-    stateVersion: 4,
+    stateVersion: 5,
     stateSchema: { parse: (value) => value },
     wire: {
       viewSchema: { parse: (value) => value },
       view: (state) => {
+        const scope = sessionThresholds.describe(state)
+        const config = scope.effective
         const assessment = assess(state, config)
         return {
+          settingsNs: ctx.fiber?.entry?.options?.id ?? null,
+          sessionId: scope.sessionId,
+          sessionThresholds: scope,
           turn: state.turn,
           step: state.step,
           contextWindow: state.contextWindow,
@@ -1679,6 +1713,7 @@ function registerProjection(ctx, config, getPresets, getModels) {
             {
               id: 'turns',
               value: state.turn,
+              enabled: assessment.turnsEnabled,
               watch: config.turnsWatch,
               soft: config.turnsSoft,
               urgent: config.turnsUrgent,
@@ -1706,14 +1741,16 @@ function registerProjection(ctx, config, getPresets, getModels) {
             : Boolean(state.handoffPending),
           handoffSucceeded: state.handoffSucceeded,
           newSessionId: state.newSessionId ?? null,
-          autoOpenNewSession: config.autoOpenNewSession,
-          handoffPrompt: config.handoffPrompt,
+          autoOpenNewSession: options.autoOpenNewSession,
+          handoffPrompt: options.handoffPrompt,
           presets: typeof getPresets === 'function' ? getPresets() : [],
           models: typeof getModels === 'function' ? getModels() : [],
         }
       },
     },
-    init: () => ({
+    init: (header) => ({
+      sessionId: header?.id ?? null,
+      cwd: header?.cwd ?? null,
       turn: 0,
       step: 0,
       contextWindow: 0,
@@ -1766,6 +1803,10 @@ function registerProjection(ctx, config, getPresets, getModels) {
             handoffPending: [...pending.filter((id) => id !== callId), callId].slice(-8),
           }
         }
+        case 'command/done':
+          // Durable command settlement is the publication pulse; no custom
+          // Session settings events or mutable Session-log configuration.
+          return isThresholdMutation(event.data) ? { ...state } : state
         case 'tool/result': {
           const callId = String(event.data?.message?.toolCallId ?? event.data?.callId ?? '')
           const pending = Array.isArray(state.handoffPending) ? state.handoffPending : []
@@ -1795,7 +1836,8 @@ export const inject = ['tools', 'systemPrompt', 'sessionProjections']
 
 /** Activate the bundle. */
 export async function apply(ctx, rawConfig) {
-  const config = normalizeConfig(rawConfig)
+  const config = normalizeOptions(rawConfig)
+  const sessionThresholds = await createSessionThresholds(ctx, () => readThresholds(rawConfig))
   const completed = new Map()
   const inFlight = new Map()
   let presets = []
@@ -1805,7 +1847,7 @@ export async function apply(ctx, rawConfig) {
   try {
     // 0.2.2+/0.3 return an awaitable handle; 0.2.0/0.2.1 return a synchronous
     // disposer and must be read through the registry-level stateOf fallback.
-    pressureHandle = await registerProjection(ctx, config, () => presets, () => models)
+    pressureHandle = await registerProjection(ctx, config, sessionThresholds, () => presets, () => models)
   } catch (error) {
     ctx.logger?.warn?.(`session-handoff: the pressure projection could not be registered on this DSH build (${String(error)}); continuing without pressure metrics`)
   }
@@ -1896,14 +1938,37 @@ export async function apply(ctx, rawConfig) {
       name: 'session-handoff-pressure',
       order: 4500,
       text: (context) => {
-        const agent = context?.agent ?? context?.scope
-        if (agent?.session === undefined) return ''
-        const state = getPressureState(agent.session)
+        // Native request admission refreshes this provider, so both request
+        // pressure and the Client projection resolve the same effective snapshot.
+        const session = context?.session ?? context?.agent?.session ?? context?.scope?.session
+        if (session === undefined) return ''
+        const state = getPressureState(session)
         if (state === undefined) return ''
-        return pressureText(state, assess(state, config), config)
+        const effective = { ...config, ...sessionThresholds.thresholds(session) }
+        return pressureText(state, assess(state, effective), effective)
       },
     }))
     install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, getPressureState)))
+    install('the threshold settings command', () => {
+      const commands = serviceOf(ctx, 'commands')
+      if (commands === undefined || typeof commands.register !== 'function') {
+        throw new Error('the DSH commands service is not available')
+      }
+      return commands.register({
+        name: THRESHOLD_COMMAND,
+        description: 'Inspect, set, or clear this Session\'s handoff thresholds. Pass JSON with action describe|set|clear, expectedRevision for writes, and all fourteen values for set.',
+        recordInput: false,
+        handler: async invocation => {
+          let input
+          try { input = JSON.parse(invocation.rawInput || '') } catch {
+            return { kind: 'error', text: 'Expected a JSON payload for session handoff thresholds.' }
+          }
+          const result = await sessionThresholds.execute(invocation.agent, input)
+          return { kind: result.ok ? 'success' : 'error', text: JSON.stringify(result) }
+        },
+      })
+    })
+    install('session threshold storage cleanup', () => () => { void sessionThresholds.close() })
     install('the /handoff command', () => {
       const commands = serviceOf(ctx, 'commands')
       if (commands === undefined || typeof commands.register !== 'function') {
