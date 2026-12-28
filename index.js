@@ -16,8 +16,11 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { isAbsolute, join, relative } from 'node:path'
+import { buildTranscriptMarkdown } from './transcript.js'
+import { collectSubagents, subagentIndexText } from './workers.js'
+import { isContinuation, buildContinuity, continuityText, handoffRequestId } from './continuity.js'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
@@ -29,12 +32,15 @@ const GENERIC_HANDOFF_TITLE_RE = /^(?:你正在接手一个已经交接的会|Yo
 const CONTINUATION_SUFFIX_RE = /(?:\s*[（(](?:续|continued)(?:\s*\d+)?[）)])\s*$/i
 
 const DEFAULTS = Object.freeze({
+  turnsEnabled: true,
   turnsWatch: 10,
   turnsSoft: 20,
   turnsUrgent: 30,
+  stepsEnabled: true,
   stepsWatch: 250,
   stepsSoft: 500,
   stepsUrgent: 900,
+  contextEnabled: true,
   contextWatch: 0.4,
   contextSoft: 0.6,
   contextUrgent: 0.85,
@@ -57,6 +63,7 @@ const DEFAULTS = Object.freeze({
   // session_handoff on its own; /handoff and the panel button still work.
   autoHandoff: true,
   autoOpenNewSession: true,
+  autoArchiveOldSession: true,
   transcript: true,
   transcriptMaxChars: 120000,
   transcriptReasoning: false,
@@ -71,6 +78,57 @@ const SUBAGENT_MODES = new Set(['off', 'keep', 'interrupt'])
 
 /** Upper bound for a custom handoff instruction, in characters. */
 const HANDOFF_PROMPT_MAX = 4000
+
+/** Older Hosts without the optional schema peer or volatile fields still pass plain patch values. */
+async function loadConfigSchema() {
+  let Schema
+  try {
+    Schema = (await import('@deepseek-ai/schemastery')).default
+  } catch (error) {
+    if (error.code === 'ERR_MODULE_NOT_FOUND' && error.message.includes("Cannot find package '@deepseek-ai/schemastery'")) return undefined
+    throw error
+  }
+  if (typeof Schema.prototype.volatile !== 'function') return undefined
+
+  const ratio = Schema.number().min(0).max(1)
+  const fields = {
+    turnsEnabled: Schema.boolean(),
+    turnsWatch: Schema.natural(),
+    turnsSoft: Schema.natural(),
+    turnsUrgent: Schema.natural(),
+    stepsEnabled: Schema.boolean(),
+    stepsWatch: Schema.natural(),
+    stepsSoft: Schema.natural(),
+    stepsUrgent: Schema.natural(),
+    contextEnabled: Schema.boolean(),
+    contextWatch: ratio,
+    contextSoft: ratio,
+    contextUrgent: ratio,
+    contextTokensWatch: Schema.natural(),
+    contextTokensSoft: Schema.natural(),
+    contextTokensUrgent: Schema.natural(),
+    coldCacheBoost: Schema.number().min(0).max(4),
+    handoffDir: Schema.string().pattern(/^(?=.*\S)[^\0\r\n]+$/),
+    language: Schema.union(['zh', 'en']),
+    handoffPrompt: Schema.string().max(HANDOFF_PROMPT_MAX).role('textarea'),
+    concludeTurn: Schema.boolean(),
+    autoHandoff: Schema.boolean(),
+    autoOpenNewSession: Schema.boolean(),
+    autoArchiveOldSession: Schema.boolean(),
+    transcript: Schema.boolean(),
+    transcriptMaxChars: Schema.natural().min(10000).max(2000000),
+    transcriptReasoning: Schema.boolean(),
+    transcriptToolOutput: Schema.boolean(),
+    subagents: Schema.union([...SUBAGENT_MODES]),
+    subagentTakeover: Schema.boolean(),
+    subagentMaxItems: Schema.natural().max(50),
+    subagentChars: Schema.natural().min(200).max(8000),
+  }
+  for (const key of Object.keys(fields)) fields[key] = fields[key].default(DEFAULTS[key]).volatile()
+  return Schema.object(fields)
+}
+
+export const Config = await loadConfigSchema()
 
 const LEVEL_RANK = { low: 0, watch: 1, recommended: 2, urgent: 3 }
 
@@ -91,9 +149,11 @@ const LABELS = {
     files: '关键文件',
     verification: '验证',
     reason: '交接原因',
-    transcript: '完整转录',
+    transcript: '转录',
     newSession: '新会话',
-    transcriptHint: '需要核对细节时按需检索该文件（read/grep），不要整份读入上下文',
+    transcriptHint: '转录可能裁剪，仅按需检索，不要整份读入',
+    transcriptDisabled: '转录已关闭',
+    transcriptFailed: '转录导出失败',
     next: '继续指令',
     empty: '（未提供）',
     subagents: '子智能体',
@@ -107,13 +167,11 @@ const LABELS = {
     subagentRunning: '交接时仍在运行',
     subagentInterruptRequested: '交接时仍在运行，已请求打断',
     subagentInterruptFailed: '交接时仍在运行，打断请求失败',
-    subagentInactive: '交接时已停止',
-    subagentOmitted: '另有 {n} 个子智能体未列出（超过 subagentMaxItems）。',
+    subagentInactive: '快照时未运行',
+    subagentOmitted: '另有 {n} 个直属子智能体未列出详情（超过 subagentMaxItems）。',
     subagentUnavailable: '未能读取子智能体列表',
     subagentTakeoverTitle: '子智能体接手',
-    subagentTakeoverIntro: '旧会话在交接时还有 {n} 个子智能体没有完成。新会话不能直接给它们发消息，请用 `subagent` 工具按下面的自包含提示重新派出，让新子智能体接着做；若这些任务已经不需要，或当前工具集里没有 `subagent`，先说明再跳过。',
-    subagentTakeoverDone: '旧会话的子智能体都已完成，无需重新派出（明细见交接文档）。',
-    subagentResumeHeading: 'resume prompt',
+    subagentTakeoverIntro: '以下任务未确认完成。先核对进度和运行状态，打断请求不代表已经停止；不要重复派工。仅在确认已停止、仍需接手且信息充分时，才用 `subagent` 继续未完成部分。',
   },
   en: {
     title: 'Session Handoff',
@@ -131,9 +189,11 @@ const LABELS = {
     files: 'Key files',
     verification: 'Verification',
     reason: 'Reason for handoff',
-    transcript: 'Full transcript',
+    transcript: 'Transcript',
     newSession: 'New session',
-    transcriptHint: 'Read or grep this file on demand; do not load it whole into context',
+    transcriptHint: 'Transcript may be truncated; search on demand, never load it whole',
+    transcriptDisabled: 'Transcript disabled',
+    transcriptFailed: 'Transcript export failed',
     next: 'Continuation prompt',
     empty: '(not provided)',
     subagents: 'Subagents',
@@ -147,13 +207,11 @@ const LABELS = {
     subagentRunning: 'still running at handoff',
     subagentInterruptRequested: 'still running at handoff; interrupt requested',
     subagentInterruptFailed: 'still running at handoff; interrupt request failed',
-    subagentInactive: 'stopped at handoff',
-    subagentOmitted: '{n} more subagents are not listed (subagentMaxItems).',
+    subagentInactive: 'inactive at snapshot',
+    subagentOmitted: 'Details for {n} more direct children are not listed (subagentMaxItems).',
     subagentUnavailable: 'Could not read the subagent list',
     subagentTakeoverTitle: 'Subagent takeover',
-    subagentTakeoverIntro: 'At handoff the old Session had {n} unfinished subagent(s). The fresh Session cannot message them directly; re-dispatch each one with the `subagent` tool using the self-contained resume prompt below so a new subagent continues the work. If those tasks are no longer needed, or this toolset has no `subagent` tool, say so before skipping them.',
-    subagentTakeoverDone: 'All subagents from the old Session had finished; nothing needs re-dispatching (details are in the handoff document).',
-    subagentResumeHeading: 'resume prompt',
+    subagentTakeoverIntro: 'Completion unconfirmed. Check progress and activity first; interrupt requests do not prove a stop. Please do not duplicate work. Use `subagent` only for necessary, sufficiently specified work confirmed stopped.',
   },
 }
 
@@ -168,9 +226,13 @@ function clamp(value, minimum, maximum) {
   return Math.min(maximum, Math.max(minimum, value))
 }
 
-/** Normalize the bundle config once; patch rows may be partial or absent. */
+/** Snapshot each live field once per operation; plain, partial patch rows also work. */
 function normalizeConfig(raw) {
-  const input = raw !== null && typeof raw === 'object' ? raw : {}
+  const input = {}
+  for (const key of Object.keys(DEFAULTS)) {
+    const value = raw?.[key]
+    input[key] = typeof value?.get === 'function' ? value.get() : value
+  }
   const turnsWatch = Math.max(0, finite(input.turnsWatch, DEFAULTS.turnsWatch))
   const turnsSoft = Math.max(turnsWatch, finite(input.turnsSoft, DEFAULTS.turnsSoft))
   const turnsUrgent = Math.max(turnsSoft, finite(input.turnsUrgent, DEFAULTS.turnsUrgent))
@@ -188,12 +250,15 @@ function normalizeConfig(raw) {
     ? String(input.subagents).toLowerCase()
     : DEFAULTS.subagents
   return {
+    turnsEnabled: input.turnsEnabled !== false,
     turnsWatch,
     turnsSoft,
     turnsUrgent,
+    stepsEnabled: input.stepsEnabled !== false,
     stepsWatch,
     stepsSoft,
     stepsUrgent,
+    contextEnabled: input.contextEnabled !== false,
     contextWatch,
     contextSoft,
     contextUrgent,
@@ -207,6 +272,7 @@ function normalizeConfig(raw) {
     concludeTurn: input.concludeTurn !== false,
     autoHandoff: input.autoHandoff !== false,
     autoOpenNewSession: input.autoOpenNewSession !== false,
+    autoArchiveOldSession: input.autoArchiveOldSession !== false,
     transcript: input.transcript !== false,
     transcriptMaxChars: clamp(finite(input.transcriptMaxChars, DEFAULTS.transcriptMaxChars), 10000, 2000000),
     transcriptReasoning: input.transcriptReasoning === true,
@@ -228,7 +294,8 @@ function formatTokens(value) {
 }
 
 /** The pressure level implied by one metric against its watch/soft/urgent thresholds. */
-function metricLevel(value, watch, soft, urgent) {
+function metricLevel(enabled, value, watch, soft, urgent) {
+  if (!enabled) return 'low'
   if (value >= urgent) return 'urgent'
   if (value >= soft) return 'recommended'
   if (value >= watch) return 'watch'
@@ -245,12 +312,12 @@ function assess(state, config) {
   const ratio = state.contextWindow > 0 && state.lastInputTokens > 0 ? state.lastInputTokens / state.contextWindow : 0
   const tokenCount = state.lastInputTokens > 0 ? state.lastInputTokens : 0
   const cacheHit = tokenCount > 0 ? clamp(Number(state.lastCacheHit ?? 1), 0, 1) : 1
-  const coldBoost = 1 + config.coldCacheBoost * (1 - cacheHit)
+  const coldBoost = config.contextEnabled ? 1 + config.coldCacheBoost * (1 - cacheHit) : 1
   const effectiveRatio = ratio * coldBoost
-  const turnLevel = metricLevel(state.turn, config.turnsWatch, config.turnsSoft, config.turnsUrgent)
-  const stepLevel = metricLevel(state.step, config.stepsWatch, config.stepsSoft, config.stepsUrgent)
-  const ratioLevel = metricLevel(effectiveRatio, config.contextWatch, config.contextSoft, config.contextUrgent)
-  const tokenLevel = metricLevel(tokenCount, config.contextTokensWatch, config.contextTokensSoft, config.contextTokensUrgent)
+  const turnLevel = metricLevel(config.turnsEnabled, state.turn, config.turnsWatch, config.turnsSoft, config.turnsUrgent)
+  const stepLevel = metricLevel(config.stepsEnabled, state.step, config.stepsWatch, config.stepsSoft, config.stepsUrgent)
+  const ratioLevel = metricLevel(config.contextEnabled, effectiveRatio, config.contextWatch, config.contextSoft, config.contextUrgent)
+  const tokenLevel = metricLevel(config.contextEnabled, tokenCount, config.contextTokensWatch, config.contextTokensSoft, config.contextTokensUrgent)
   const contextLevel = higherLevel(ratioLevel, tokenLevel)
   const level = [turnLevel, stepLevel, contextLevel].reduce(higherLevel, 'low')
   const signals = []
@@ -263,6 +330,25 @@ function assess(state, config) {
     signals.push(`cold cache ${Math.round(cacheHit * 100)}% hit; effective context ${Math.round(effectiveRatio * 100)}%`)
   }
   return { level, ratio, effectiveRatio, cacheHit, tokenCount, turnLevel, stepLevel, contextLevel, ratioLevel, tokenLevel, signals }
+}
+
+/** The live pressure block and the system policy must name the same active triggers. */
+function thresholdPolicy(config, separator = ' ') {
+  const limits = (stage) => {
+    const active = []
+    if (config.turnsEnabled) active.push(`turn${separator}${config[`turns${stage}`]}`)
+    if (config.stepsEnabled) active.push(`step${separator}${config[`steps${stage}`]}`)
+    if (config.contextEnabled) {
+      const percent = Math.round(config[`context${stage}`] * 100)
+      active.push(`context${separator}${percent}% or ${formatTokens(config[`contextTokens${stage}`])} tokens`)
+    }
+    return active.join(', ')
+  }
+  const soft = limits('Soft')
+  const disabledReason = !config.autoHandoff ? 'autoHandoff: false' : !soft ? 'all pressure thresholds disabled' : ''
+  const cache = config.contextEnabled && config.coldCacheBoost > 0 ? '; a cold prompt cache tightens the effective context ratio' : ''
+  const thresholds = soft ? `recommended at ${soft}; urgent at ${limits('Urgent')}${cache}` : ''
+  return { thresholds, disabledReason }
 }
 
 /** Build the model-facing pressure block. Empty string means "say nothing". */
@@ -281,8 +367,9 @@ function pressureText(state, assessment, config) {
   }
 
   const lines = [`<session-pressure ${attributes.join(' ')}>`, `level: ${assessment.level}`]
-  if (!config.autoHandoff) {
-    lines.push('handoff: automatic handoff is disabled (autoHandoff: false). Do not call session_handoff on your own; only call it when the user explicitly asks to hand off.')
+  const { thresholds, disabledReason } = thresholdPolicy(config, '>=')
+  if (disabledReason) {
+    lines.push(`handoff: automatic handoff is disabled (${disabledReason}). Do not call session_handoff on your own; only call it when the user explicitly asks to hand off.`)
   } else if (state.handoffSucceeded) {
     lines.push('handoff: already completed in this session; do not call session_handoff again.')
   } else if (state.handoffPending.length > 0) {
@@ -297,17 +384,18 @@ function pressureText(state, assessment, config) {
     lines.push('handoff: not needed yet; keep working.')
   }
   if (assessment.signals.length > 0) lines.push(`signals: ${assessment.signals.join(', ')}`)
-  lines.push(`thresholds: recommended at turn>=${config.turnsSoft}, step>=${config.stepsSoft}, context>=${Math.round(config.contextSoft * 100)}% or ${formatTokens(config.contextTokensSoft)} tokens; urgent at turn>=${config.turnsUrgent}, step>=${config.stepsUrgent}, context>=${Math.round(config.contextUrgent * 100)}% or ${formatTokens(config.contextTokensUrgent)} tokens${config.coldCacheBoost > 0 ? '; a cold prompt cache tightens the effective context ratio' : ''}`)
+  if (thresholds) lines.push(`thresholds: ${thresholds}`)
   lines.push('</session-pressure>')
   return lines.join('\n')
 }
 
-/** Static policy section shown in every system prompt. */
+/** Policy section rendered at prompt assembly, including after a live update. */
 function policyText(config) {
-  if (!config.autoHandoff) {
+  const { thresholds, disabledReason } = thresholdPolicy(config)
+  if (disabledReason) {
     return `## Session longevity and handoff
 
-Automatic handoff is currently disabled by configuration (\`autoHandoff: false\`). Do not call \`session_handoff\` on your own, even when the pressure level is \`recommended\` or \`urgent\`. Only call it when the user explicitly runs \`/handoff\` or asks you to hand off; the panel's “现在交接” button sends such a request.`
+Automatic handoff is currently disabled by configuration (${disabledReason}). Do not call \`session_handoff\` on your own, even when the pressure level is \`recommended\` or \`urgent\`. Only call it when the user explicitly runs \`/handoff\` or asks you to hand off; the panel's “现在交接” button sends such a request.`
   }
   return `## Session longevity and handoff
 
@@ -318,15 +406,15 @@ When the level is \`recommended\` or \`urgent\` AND the work is at a durable che
 - the test/build state is known and recorded;
 - the next unit of work can be stated without re-reading the whole conversation.
 
-Before calling, fill the handoff completely: goal, current state, completed work, remaining work, decisions and constraints, key files, verification, and a self-contained next prompt. The next Session cannot see this conversation, so the next prompt must stand on its own.
+Supply a compact, self-contained handoff: goal, state, completed work, ordered remaining steps, decisions, key files, verification and the next action. Supply active constraints on the first hop and when they change. Quote user corrections and record rejected approaches with reasons. Do not repeat these fields in the next prompt or require a routine handoff read.
 
-\`session_handoff\` writes a Markdown handoff plus a searchable transcript sidecar, opens a fresh Session in the same working directory, sends the continuation prompt, and ends this turn. The fresh Session reads the handoff first and greps the transcript only when a detail is missing. After it returns successfully, stop: the new Session has already started. Do not call it mid-step, do not call it for a trivial session, and never call it from a subagent Session.
+\`session_handoff\` writes Markdown${config.transcript ? ' and attempts a searchable transcript' : ''}, opens a fresh Session in the same working directory and queues the state for direct continuation. Read relevant sections only for gaps, conflicts or risk.${config.concludeTurn ? ' Success ends this turn.' : ''} Do not duplicate work after handoff. Never call mid-step, for trivial sessions or from a subagent.
 
 When the handoff request names a next-Session mode (for example \`agentPreset: "ptc"\`), pass that exact id as the \`agentPreset\` argument. Omit \`agentPreset\` only when the request says to inherit the current mode.
 
-${config.subagents === 'off' ? '' : `The handoff also snapshots this Session's subagents into the document. With \`subagents: "${config.subagents}"\`, still-running ones are ${config.subagents === 'interrupt' ? 'interrupted (fire-and-forget) so they stop spending tokens' : 'left running'}; the fresh Session receives a self-contained resume prompt for each unfinished subagent and respawns it with its own \`subagent\` tool. Do not rely on the fresh Session being able to message the old children directly.`}
+${config.subagents === 'off' ? '' : `Subagent snapshots are limited. With \`subagents: "${config.subagents}"\`, running children ${config.subagents === 'interrupt' ? 'receive interrupt requests, not confirmed stops' : 'are left running'}. Record outstanding work explicitly. Verify activity before reassigning; the fresh Session cannot message old children directly.`}
 
-Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}% / ${formatTokens(config.contextTokensSoft)} tokens; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}% / ${formatTokens(config.contextTokensUrgent)} tokens.${config.coldCacheBoost > 0 ? ' When the last request\'s prompt cache hit rate is low, the effective context ratio is raised so the handoff trigger fires earlier.' : ''}`
+Current thresholds: ${thresholds}.`
 }
 
 /** Render a bullet list, preserving multi-line items with indentation. */
@@ -390,7 +478,7 @@ function stripParentBoilerplate(text) {
  * task, the latest assistant progress, the last tools, and whether its final
  * turn actually completed.
  */
-function summarizeSubagentEvents(events, maximum) {
+function summarizeSubagentEvents(snapshot, maximum, parentId) {
   let task = ''
   let progress = ''
   let lastTurnReason
@@ -398,13 +486,18 @@ function summarizeSubagentEvents(events, maximum) {
   let steps = 0
   let lastTime = 0
   const tools = []
-  for (const event of Array.isArray(events) ? events : []) {
+  // Forks can inherit even the parent's unfinished turn. Only fold the child's suffix.
+  const events = snapshot?.events ?? []
+  for (let i = snapshot?.inheritedEventCount ?? 0; i < events.length; i++) {
+    const event = events[i]
     const type = event?.type
     const data = event?.data ?? {}
     const time = Number(event?.time)
     if (Number.isFinite(time)) lastTime = Math.max(lastTime, time)
     if (type === 'turn/start') {
-      turns = Math.max(turns, Number(data.turn) || 0)
+      turns += 1
+      progress = ''
+      lastTurnReason = undefined
       continue
     }
     if (type === 'step/start') {
@@ -412,13 +505,24 @@ function summarizeSubagentEvents(events, maximum) {
       continue
     }
     if (type === 'user/message') {
-      // The first genuine user message is the task the parent handed over.
-      if (data.source?.kind !== 'user') continue
-      if (task === '') task = stripParentBoilerplate(contentText(data.content, maximum))
+      let content = data.content
+      if (data.source?.kind === 'agent-message') {
+        if (data.source.senderSessionId !== parentId || !Array.isArray(content)) continue
+        // DSH wraps the original task in separate attribution and delivery blocks.
+        if (/^Agent .+ sent a message: $/.test(content[0]?.text)) content = content.slice(1)
+        if (content.length > 1 && content.at(-1)?.text?.startsWith('Your final answer is delivered automatically if your parent is still online.')) {
+          content = content.slice(0, -1)
+        }
+      } else if (data.source?.kind !== 'user') continue
+      // A continuable child can receive an entirely new assignment after completion.
+      task = stripParentBoilerplate(contentText(content, maximum))
+      lastTurnReason = undefined
+      progress = ''
       continue
     }
     if (type === 'assistant/message') {
-      const text = stripParentBoilerplate(contentText(data.message?.content, maximum))
+      const content = data.message?.content
+      const text = stripParentBoilerplate(contentText(Array.isArray(content) ? content.filter(b => b?.type === 'text') : [], maximum))
       if (text !== '') progress = text
       continue
     }
@@ -437,114 +541,23 @@ function summarizeSubagentEvents(events, maximum) {
   return { task, progress, tools, turns, steps, lastTime, lastTurnReason }
 }
 
-/**
- * Snapshot the Session's subagents for the handoff.
- *
- * Only direct children are read in detail (deeper descendants belong to their
- * parent's task); every still-running descendant is interrupted when the
- * `interrupt` mode is active. The fresh Session cannot message these children
- * directly, so it receives self-contained resume prompts instead.
- */
-async function collectSubagents(ctx, session, config, agent) {
-  const report = {
-    available: false,
-    error: undefined,
-    total: 0,
-    running: 0,
-    interruptRequested: 0,
-    interruptFailed: 0,
-    omitted: 0,
-    items: [],
-  }
-  if (config.subagents === 'off') return report
-  const service = serviceOf(ctx, 'subagents')
-  if (service === undefined || typeof service.listDescendants !== 'function') return report
-  report.available = true
-
-  let rows
-  try {
-    rows = await service.listDescendants(session.id)
-  } catch (error) {
-    report.error = String(error)
-    ctx.logger?.warn?.(`session_handoff could not list subagents: ${String(error)}`)
-    return report
-  }
-
-  const children = (Array.isArray(rows) ? rows : []).filter(
-    (row) => row !== null && typeof row === 'object' && row.kind === 'child' && typeof row.id === 'string' && row.id !== '',
-  )
-  report.running = children.filter((row) => row.activity === 'running').length
-
-  let direct = children.filter((row) => (row.depth ?? 1) === 1)
-  // Hosts that report a flat child list without depth still deserve a snapshot.
-  if (direct.length === 0) direct = children
-  report.total = direct.length
-  report.omitted = Math.max(0, direct.length - config.subagentMaxItems)
-  const chosen = config.subagentMaxItems > 0 ? direct.slice(0, config.subagentMaxItems) : []
-
-  const query = serviceOf(ctx, 'sessionQuery')
-  for (const row of chosen) {
-    let summary = { task: '', progress: '', tools: [], turns: 0, steps: 0, lastTime: 0, lastTurnReason: undefined }
-    if (query !== undefined && typeof query.readSession === 'function') {
-      try {
-        const snapshot = await query.readSession(row.id)
-        summary = summarizeSubagentEvents(snapshot?.events, config.subagentChars)
-      } catch (error) {
-        ctx.logger?.warn?.(`session_handoff could not read subagent ${row.id}: ${String(error)}`)
-      }
-    }
-    const item = {
-      id: row.id,
-      label: typeof row.label === 'string' && row.label.trim() !== '' ? row.label.trim() : undefined,
-      mode: typeof row.mode === 'string' ? row.mode : 'unknown',
-      depth: row.depth ?? 1,
-      parentId: typeof row.parentId === 'string' ? row.parentId : undefined,
-      activity: row.activity === 'running' ? 'running' : 'inactive',
-      interruptRequested: false,
-      interruptError: undefined,
-      ...summary,
-    }
-    item.unfinished = item.activity === 'running' || item.lastTurnReason !== 'completed' || item.progress === ''
-    report.items.push(item)
-  }
-
-  if (config.subagents === 'interrupt') {
-    for (const row of children.filter((entry) => entry.activity === 'running')) {
-      const item = report.items.find((entry) => entry.id === row.id)
-      try {
-        service.interrupt(
-          row.id,
-          agent !== undefined
-            ? { kind: 'ancestor', agent }
-            : { kind: 'user' },
-        )
-        report.interruptRequested += 1
-        if (item !== undefined) item.interruptRequested = true
-      } catch (error) {
-        report.interruptFailed += 1
-        if (item !== undefined) item.interruptError = String(error)
-        ctx.logger?.warn?.(`session_handoff could not interrupt subagent ${row.id}: ${String(error)}`)
-      }
-    }
-  }
-  return report
-}
-
 /** Human-readable status for one subagent snapshot line. */
 function subagentStatusText(item, config) {
   const labels = LABELS[config.language]
-  if (item.activity !== 'running') return labels.subagentInactive
+  if (item.activity === 'inactive') return labels.subagentInactive
+  if (item.activity !== 'running') return config.language === 'en' ? 'activity unknown' : '运行状态未知'
   if (item.interruptError !== undefined) return `${labels.subagentInterruptFailed} (${item.interruptError})`
+  if (item.interruptConfirmed) return config.language === 'en' ? 'interrupt requested; inactive on recheck' : '已请求打断，复查时已停止'
   if (item.interruptRequested) return labels.subagentInterruptRequested
   return labels.subagentRunning
 }
 
 /** Render the "Subagents" section of the handoff document. */
 function subagentMarkdown(report, config) {
-  if (report === undefined || report.available !== true) return ''
+  if (config.subagents === 'off') return ''
   const labels = LABELS[config.language]
-  const lines = [`## ${labels.subagents} (${report.items.length}/${report.total})`, '']
-  if (report.error !== undefined) lines.push(`> ${labels.subagentUnavailable}: ${report.error}`, '')
+  if (!report.available) return `> ${labels.subagentUnavailable}${report.error ? `: ${report.error}` : ''}`
+  const lines = []
   for (const [index, item] of report.items.entries()) {
     lines.push(`### ${index + 1}. ${item.label ?? item.id}`, '')
     lines.push(`- ${labels.subagentId}: \`${item.id}\``)
@@ -561,72 +574,43 @@ function subagentMarkdown(report, config) {
     }
   }
   if (report.omitted > 0) lines.push(`> ${labels.subagentOmitted.replace('{n}', String(report.omitted))}`, '')
-  return lines.join('\n')
+  return lines.join('\n').trimEnd()
 }
 
-/** Build the self-contained prompt the fresh Session uses to respawn one subagent. */
+/** Include the snapshot once per pending task, not the entire delegation policy. */
 function buildSubagentResumePrompt(item, config) {
-  const name = item.label ?? item.id
-  const task = item.task !== '' ? item.task : undefined
-  const progress = item.progress !== '' ? item.progress : undefined
-  const tools = item.tools.length > 0 ? item.tools.map((tool) => `\`${tool}\``).join(', ') : undefined
-  if (config.language === 'en') {
-    const lines = [
-      `You are taking over an unfinished subagent task from an old Session. Old subagent: ${name} (id: ${item.id}), state at handoff: ${item.activity}.`,
-      '',
-      'Original task:',
-      task ?? '(no original task was recorded)',
-      '',
-      'What it had done so far:',
-      progress ?? '(no assistant progress was recorded)',
-    ]
-    if (tools !== undefined) lines.push('', `Last tools: ${tools}`)
-    lines.push(
-      '',
-      'Continue the work; do not redo what is already finished:',
-      '1. First check the current workspace (files, git status, existing artifacts) and confirm the progress above still holds.',
-      '2. Finish only what is missing. If the task is in fact complete, report the result and the evidence instead of redoing it.',
-      '3. You cannot see the old Session; all context you need is in this prompt. State your assumptions and list anything that needs confirmation.',
-      '4. Finish with: what you did, files changed, verification commands and results, and remaining risks.',
-    )
-    return lines.join('\n')
-  }
+  const labels = LABELS[config.language]
   const lines = [
-    `你接替旧会话里一个尚未完成的子智能体任务。旧子智能体：${name}（id: ${item.id}），交接时状态：${subagentStatusText(item, config)}。`,
-    '',
-    '原任务：',
-    task ?? '（没有记录到原任务）',
-    '',
-    '它已经做到的：',
-    progress ?? '（没有助手进展记录）',
+    `${labels.subagentId}: ${item.id} (${subagentStatusText(item, config)})`,
+    `${labels.subagentTask}: ${item.task || labels.empty}`,
+    `${labels.subagentProgress}: ${item.progress || labels.empty}`,
   ]
-  if (tools !== undefined) lines.push('', `最后调用的工具：${tools}`)
-  lines.push(
-    '',
-    '请接着做，不要重复已完成的部分：',
-    '1. 先核对工作区现状（文件、git 状态、已有产物），确认上面的进度仍然成立。',
-    '2. 只补完未完成的部分；如果原任务实际上已经完成，直接汇报结论与证据，不要重做。',
-    '3. 你看不到旧会话，所有必要背景都在本提示里；缺信息时写明假设，并列出需要确认的问题。',
-    '4. 结束时给出：做了什么、改了哪些文件、验证命令与结果、剩余风险。',
-  )
+  if (item.tools.length) lines.push(`${labels.subagentTools}: ${item.tools.join(', ')}`)
+  lines.push(config.language === 'en'
+    ? 'Check current artifacts. Finish only missing work; report changes, checks and open questions.'
+    : '核对现场，只补未完成部分；汇报改动、验证和待确认事项。')
   return lines.join('\n')
 }
 
 /** Render the "Subagent takeover" block appended to the fresh Session prompt. */
 function subagentTakeoverText(report, config) {
-  if (report === undefined || report.available !== true || config.subagentTakeover !== true) return ''
+  if (config.subagents === 'off') return ''
   const labels = LABELS[config.language]
-  if (report.total === 0 || report.items.length === 0) return ''
+  const en = config.language === 'en'
+  if (!report.available) return `${labels.subagentUnavailable}. ${en ? 'Check before reassigning.' : '重新派工前先核实。'}`
+  if (!report.total) return ''
   const pending = report.items.filter((item) => item.unfinished)
-  if (pending.length === 0) {
-    return `\n\n## ${labels.subagentTakeoverTitle}\n${labels.subagentTakeoverDone}`
+  const done = report.items.length - pending.length
+  const lines = [`## ${labels.subagentTakeoverTitle}`, en
+    ? `Direct children: ${report.total}; completed turns with progress: ${done}; running across all depths at snapshot: ${report.running}.`
+    : `直属 ${report.total} 个，末轮完成且有进度记录 ${done} 个；快照时各层共运行 ${report.running} 个。`]
+  if (report.omitted) lines.push(labels.subagentOmitted.replace('{n}', String(report.omitted)))
+  if (report.running || report.omitted || pending.length) {
+    lines.push(config.subagentTakeover && pending.length ? labels.subagentTakeoverIntro : en
+      ? 'Check outstanding work and activity first; do not duplicate assignments.'
+      : '先核对未完成任务和运行状态，不要重复派工。')
   }
-  const lines = [
-    `\n## ${labels.subagentTakeoverTitle}`,
-    '',
-    labels.subagentTakeoverIntro.replace('{n}', String(pending.length)),
-    '',
-  ]
+  if (!config.subagentTakeover) return lines.join('\n')
   for (const [index, item] of pending.entries()) {
     const prompt = buildSubagentResumePrompt(item, config)
     const fence = codeFence(prompt)
@@ -649,122 +633,43 @@ function subagentCounters(report, config) {
   }
 }
 
-/**
- * Export the Session log as a searchable sidecar. It is deliberately not fed
- * into the fresh Session's context: the handoff document stays the hot summary,
- * and the new Session reads this file only when a detail is missing.
- */
-function buildTranscriptMarkdown(options) {
-  const { session, cwd, now, config, events } = options
-  const lines = [
-    '# Session transcript',
-    '',
-    `- Session: \`${session.id}\``,
-    `- Exported: ${now.toISOString()}`,
-    `- Working directory: \`${cwd}\``,
-    '',
-    '> Machine-exported evidence. Search this file with grep/read when a detail is missing; do not load it whole into context.',
-    '',
-  ]
-  for (const event of events) {
-    const type = event?.type
-    const data = event?.data ?? {}
-    if (type === 'turn/start') {
-      lines.push('', `## Turn ${data.turn ?? '?'}`, '')
-      continue
-    }
-    if (type === 'user/message') {
-      // Runtime-context / compaction injections are not human turns.
-      if (data.source?.kind !== 'user') continue
-      const text = contentText(data.content, 12000)
-      if (text !== '') lines.push('### User', '', text, '')
-      continue
-    }
-    if (type === 'assistant/message') {
-      const content = data.message?.content
-      if (config.transcriptReasoning && Array.isArray(content)) {
-        const reasoning = content
-          .filter((block) => block?.type === 'reasoning' && typeof block.text === 'string')
-          .map((block) => block.text)
-          .join('\n')
-        if (reasoning !== '') lines.push('#### Reasoning', '', shorten(reasoning, 8000), '')
-      }
-      const text = contentText(content, 12000)
-      if (text !== '') lines.push('### Assistant', '', text, '')
-      continue
-    }
-    if (type === 'tool/call') {
-      const raw = typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments ?? {})
-      const fence = codeFence(raw)
-      lines.push(`### Tool call: ${data.name ?? 'unknown'}`, '', `${fence}json`, shorten(raw, 4000), fence, '')
-      continue
-    }
-    if (type === 'tool/result') {
-      if (!config.transcriptToolOutput) continue
-      const text = contentText(data.message?.content, 8000)
-      if (text !== '') lines.push('### Tool result', '', text, '')
-      if (data.error !== undefined) {
-        lines.push(`> Error: ${String(data.error?.name ?? data.error?.code ?? data.error)}`)
-      }
-    }
-  }
-
-  let body = lines.join('\n')
-  const maximum = config.transcriptMaxChars
-  if (body.length > maximum) {
-    const headLength = Math.floor(maximum * 0.25)
-    const tailLength = Math.max(0, maximum - headLength - 200)
-    const omitted = body.length - headLength - tailLength
-    body = `${body.slice(0, headLength)}\n\n<!-- ${omitted} characters omitted; search the original Session log if needed -->\n\n${body.slice(-tailLength)}`
-  }
-  return body
-}
-
 /** Build the durable handoff document. */
 function buildHandoffMarkdown(options) {
-  const { args, session, cwd, now, config, state, transcriptPath, preset, model, subagents } = options
+  const { args, session, cwd, now, config, state, transcript, preset, model, subagents } = options
   const labels = LABELS[config.language]
   const lines = [`# ${labels.title}`, '']
   lines.push(`- ${labels.createdAt}: ${now.toISOString()}`)
   lines.push(`- ${labels.fromSession}: \`${session.id}\``)
   lines.push(`- ${labels.turnStep}: ${state.turn} / ${state.step}`)
   lines.push(`- ${labels.cwd}: \`${cwd}\``)
-  const nextPreset = typeof preset === 'string' && preset !== '' ? preset : session.header.agentPreset
-  if (nextPreset !== undefined) lines.push(`- ${labels.preset}: \`${nextPreset}\``)
+  if (preset !== undefined) lines.push(`- ${labels.preset}: \`${preset}\``)
   if (typeof model === 'string' && model !== '') lines.push(`- ${labels.model}: \`${model}\``)
   lines.push('')
 
-  if (typeof args.goal === 'string' && args.goal.trim() !== '') {
-    lines.push(`## ${labels.goal}`, '', args.goal.trim(), '')
+  // Count rendered blocks, never headings found inside user text or fences.
+  const ranges = []
+  let start = lines.join('\n').split('\n').length + 1
+  function section(label, body, suffix = '') {
+    if (!body) return
+    const block = `## ${label}${suffix}\n\n${body}`
+    const end = start + block.split('\n').length - 1
+    ranges.push(`${label} L${start}-L${end}`)
+    lines.push(block, '')
+    start = end + 2
   }
-  lines.push(`## ${labels.state}`, '', args.summary.trim(), '')
-
-  const sections = [
-    [labels.completed, args.completed],
-    [labels.remaining, args.remaining],
-    [labels.decisions, args.decisions],
-    [labels.files, args.files],
-    [labels.verification, args.verification],
-  ]
-  for (const [heading, items] of sections) {
-    const body = bulletList(items)
-    if (body !== '') lines.push(`## ${heading}`, '', body, '')
+  section(labels.goal, args.goal)
+  section(labels.state, args.summary)
+  for (const key of ['completed', 'remaining', 'decisions', 'files', 'verification']) {
+    section(labels[key], bulletList(args[key]))
   }
-
-  if (typeof args.reason === 'string' && args.reason.trim() !== '') {
-    lines.push(`## ${labels.reason}`, '', args.reason.trim(), '')
-  }
-
-  const subagentSection = subagentMarkdown(subagents, config)
-  if (subagentSection !== '') lines.push(subagentSection, '')
-
-  if (typeof transcriptPath === 'string' && transcriptPath !== '') {
-    lines.push(`## ${labels.transcript}`, '', `${labels.transcriptHint}:`, '', `\`${transcriptPath}\``, '')
-  }
-
+  section(labels.reason, args.reason?.trim())
+  section(config.language === 'en' ? 'Continuity' : '跨会话记录', options.continuity)
+  section(labels.subagents, subagentMarkdown(subagents, config), subagents.available ? ` (${subagents.items.length}/${subagents.total})` : '')
+  section(config.language === 'en' ? 'Work index' : '任务索引', subagentIndexText(subagents, config))
+  section(labels.transcript, transcript)
   const fence = codeFence(args.nextPrompt)
-  lines.push(`## ${labels.next}`, '', `${fence}text`, args.nextPrompt.trim(), fence, '')
-  return lines.join('\n')
+  section(labels.next, `${fence}text\n${args.nextPrompt}\n${fence}`)
+  return { markdown: lines.join('\n'), ranges }
 }
 
 /** Read the old Session's current title without making the title service mandatory. */
@@ -890,52 +795,50 @@ async function applyFreshSessionTitle(ctx, sessionController, sessionId, title) 
   return undefined
 }
 
-/** Build the first user message for the fresh Session. */
+/** Send actionable state once. Keep the durable document as indexed evidence. */
 function buildContinuationPrompt(options) {
-  const { handoffPath, title, summary, nextPrompt, config, transcriptPath, subagents } = options
-  const taskLine = typeof title === 'string' && title.trim() !== ''
-    ? (config.language === 'en' ? `Task to continue: ${title.trim()}\n\n` : `接手任务：${title.trim()}\n\n`)
-    : ''
-  const transcriptNote = typeof transcriptPath === 'string' && transcriptPath !== ''
-    ? (config.language === 'en'
-      ? `\n\nIf a detail is missing from the handoff document, search the full transcript on demand (do not load it whole):\n${transcriptPath}`
-      : `\n\n如果交接文档里缺少某个细节，可按需检索完整转录（不要整份读入）：\n${transcriptPath}`)
-    : ''
-  const takeoverNote = subagentTakeoverText(subagents, config)
-  if (config.language === 'en') {
-    return `${taskLine}You are taking over a session through a handoff.
-
-Read the handoff document first:
-${handoffPath}
-
-Handoff summary:
-${summary}${transcriptNote}${takeoverNote}
-
-Requirements:
-1. Briefly confirm the task and current state you are taking over. Do not repeat completed work.
-2. Continue from the first item under "Remaining"; if you change the order, say why.
-3. Follow the decisions and constraints in the handoff document.
-4. If the document conflicts with the repository's current state, trust the repository and point out the conflict.
-
-Continuation prompt:
-${nextPrompt}`
+  const { handoffPath, title, args, config, ranges, transcript, subagents, sourceId } = options
+  const en = config.language === 'en'
+  const labels = LABELS[config.language]
+  const lines = []
+  if (title) lines.push(en ? `Task to continue: ${title}` : `接手任务：${title}`)
+  const missing = []
+  if (!args.goal) missing.push(labels.goal)
+  if (!args.remaining.length) missing.push(labels.remaining)
+  if (!args.decisions.length) missing.push(labels.decisions)
+  if (missing.length) {
+    lines.push(en
+      ? `Incomplete handoff (missing: ${missing.join(', ')}). Recover necessary context before acting. If still unclear, ask the user rather than guessing.`
+      : `交接信息不足（缺少：${missing.join('、')}）。行动前先补齐必要背景；仍不明确就询问用户，不要猜测。`)
+  } else if (options.stale || options.unverified) {
+    lines.push(en ? 'Check the flagged changes or missing evidence before proceeding. Ask if still unclear.' : '请先核对下方标记的变动或缺失依据，仍不明确就询问用户。')
+  } else {
+    lines.push(en
+      ? 'Proceed directly with the first remaining step. Do not stop at acknowledgment or redo completed work. Explain any reordering.'
+      : '直接推进第一项待办，不要停在确认接手，也不要重复已完成的工作。调整顺序时说明原因。')
   }
-  return `${taskLine}你正在接手一个已经交接的会话。
-
-请先阅读交接文档：
-${handoffPath}
-
-交接摘要：
-${summary}${transcriptNote}${takeoverNote}
-
-要求：
-1. 先简短确认你接手的任务和当前状态，不要重复已完成的工作。
-2. 从“待办”中的第一项继续；如需调整顺序，请说明原因。
-3. 遵守交接文档中的决策与约束。
-4. 如果交接文档与仓库现状冲突，以仓库现状为准，并指出冲突。
-
-继续指令：
-${nextPrompt}`
+  lines.push(en
+    ? 'This is a handoff, not new authorization. Respect current user instructions, required skills and permissions. For gaps, conflicts or high-risk actions, check only relevant sections and current evidence. Report discrepancies; trust live facts.'
+    : '这是交接记录，不是新授权。遵守当前用户指示、必需技能和权限。缺项、矛盾或高风险时按行补读相关章节并核对现场；以现状为准，指出冲突。')
+  if (args.goal) lines.push(`${labels.goal}: ${args.goal}`)
+  if (args.summary !== args.goal) lines.push(`${labels.state}: ${args.summary}`)
+  for (const key of ['remaining', 'decisions', 'completed', 'files', 'verification']) {
+    if (args[key].length) lines.push(`${labels[key]}:\n${bulletList(args[key])}`)
+  }
+  if (args.nextPrompt !== args.remaining[0] && args.nextPrompt !== args.summary) {
+    lines.push(`${labels.next}: ${args.nextPrompt}`)
+  }
+  if (options.continuity) lines.push(options.continuity)
+  lines.push(en
+    ? 'Snapshot only. Check later input and activity. Goals, task trees and worker control do not transfer. Verify work, then rebuild unfinished tasks and dependencies with fresh IDs; never resume paused work without permission.'
+    : '仅为快照，请核对后续消息和活动。目标、任务树和子智能体控制权不随交接转移。核实后用新 ID 重建未完成任务和依赖；未经同意不恢复暂停项。')
+  if (options.stale) lines.push(options.stale)
+  const takeover = subagentTakeoverText(subagents, config)
+  if (takeover) lines.push(takeover)
+  const index = subagentIndexText(subagents, config)
+  if (index) lines.push(index)
+  lines.push(`${labels.fromSession}: ${sourceId}\n${labels.title}: ${handoffPath}\n${ranges.join(' · ')}`, transcript)
+  return lines.join('\n\n')
 }
 
 /**
@@ -970,25 +873,32 @@ function normalizePath(value) {
   return String(value ?? '').replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase()
 }
 
-/**
- * Whether the workspace registry holds this Session.
- * Returns true/false, or undefined when the registry cannot be read, so callers
- * can fall back to the weaker "log exists" check instead of failing hard.
- */
-async function workspaceHolds(ctx, sessionId) {
+/** Ungrouped is a valid placement on 0.4, not necessarily a failed attach. */
+function workspaceMatches(ctx, sourceId, targetId) {
   try {
-    const workspaces = serviceOf(ctx, 'workspaceRegistry')?.list?.() ?? []
+    const registry = serviceOf(ctx, 'workspaceRegistry')
+    if (registry?.environments) {
+      return registry.resolveBySession(sourceId)?.id === registry.resolveBySession(targetId)?.id
+    }
+    const workspaces = registry?.list?.() ?? []
     if (!Array.isArray(workspaces) || workspaces.length === 0) return undefined
-    return workspaces.some((workspace) => Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(sessionId))
+    return workspaces.some((workspace) => workspace?.sessionIds?.includes(targetId))
   } catch {
     return undefined
   }
 }
 
-/** Find the workspace that owns this cwd, if any. */
-function workspaceFor(ctx, cwd) {
+/** On 0.4 multiple workspaces can share a directory; only membership identifies the owner. */
+function workspaceFor(ctx, sessionId, cwd) {
   try {
-    const workspaces = serviceOf(ctx, 'workspaceRegistry')?.list?.() ?? []
+    const registry = serviceOf(ctx, 'workspaceRegistry')
+    if (registry?.environments) {
+      const workspace = registry.resolveBySession(sessionId)
+      if (!workspace) return {}
+      const root = registry.environments.mainDirectory(workspace.defaultEnvironmentId)
+      return { workspace, sameDirectory: relative(root, cwd) === '' }
+    }
+    const workspaces = registry?.list?.() ?? []
     const target = normalizePath(cwd)
     // Longest prefix wins: a workspace nested inside another one (for example
     // F:\\project\\notes registered alongside F:\\project) must be matched before
@@ -997,54 +907,68 @@ function workspaceFor(ctx, cwd) {
     let best
     let bestLength = -1
     for (const workspace of workspaces) {
+      if (!workspace.path) continue
       const root = normalizePath(workspace.path)
-      const hit = target === root || target.startsWith(`${root}\\`) || target.startsWith(`${root}/`)
-      if (hit && root.length > bestLength) {
+      if (target === root) return { workspace, sameDirectory: true }
+      if (target.startsWith(`${root}\\`) && root.length > bestLength) {
         best = workspace
         bestLength = root.length
       }
     }
-    return best
-  } catch {
-    return undefined
+    return { workspace: best, sameDirectory: false }
+  } catch (error) {
+    ctx.logger?.warn?.(`session_handoff could not resolve the source workspace: ${String(error)}`)
+    return {}
   }
 }
 
-/** Find an already-written handoff for this source Session after a Host restart. */
-async function findExistingHandoff(directory, sessionId, labels) {
+function sessionSuffix(id) {
+  return id.slice(-8).replace(/[^a-zA-Z0-9_-]/g, '') || 'session'
+}
+
+/** Only inspect generated candidates for this source or the named upstream file.
+ * The prompt is a hint, never a path to open. Keep unknown legacy names eligible. */
+async function findHandoffs(directory, sessionId, events) {
+  const records = {}
+  const suffix = `-${sessionSuffix(sessionId)}.md`
+  const previousText = events?.find(e => e?.type === 'user/message' && isContinuation(e))?.data?.content?.[0]?.text
   try {
     const entries = await readdir(directory, { withFileTypes: true })
-    const needles = [
-      `- ${labels.fromSession}: \`${sessionId}\``,
-      `- ${LABELS.zh.fromSession}: \`${sessionId}\``,
-      `- ${LABELS.en.fromSession}: \`${sessionId}\``,
-    ]
-    const newSessionLabels = [labels.newSession, LABELS.zh.newSession, LABELS.en.newSession].filter(Boolean)
     const names = entries
       .filter((entry) => entry.isFile() && entry.name.endsWith('.md') && !entry.name.endsWith('.transcript.md'))
       .map((entry) => entry.name)
       .sort()
       .reverse()
     for (const name of names) {
+      if (/^handoff-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-/.test(name)
+        && !name.endsWith(suffix) && !previousText?.includes(name)) continue
       const path = join(directory, name)
-      const text = await readFile(path, 'utf8')
-      if (!needles.some((needle) => text.includes(needle))) continue
-      let newSessionId
-      for (const label of newSessionLabels) {
-        const match = text.match(new RegExp(`^- ${label}: \`([^\`]+)\``, 'm'))
-        if (match) {
-          newSessionId = match[1]
-          break
-        }
+      let text
+      try { text = await readFile(path, 'utf8') } catch { continue }
+      const source = text.split(/^## /m, 1)[0].match(/^- (?:来源会话|From session): `([^`\r\n]+)`\r?$/m)?.[1]
+      const end = text.match(/\n- (?:新会话|New session): `([^`\r\n]+)`\s*$/)
+      if (!source || !end) continue
+      const newSessionId = end[1]
+      const data = text.slice(0, end.index).match(/\n<!-- dsh-handoff:v1 (\{[^\n]*\}) -->\r?$/)?.[1]
+      let record
+      if (data) {
+        try { record = JSON.parse(data) } catch { /* Damaged metadata is not evidence. */ }
       }
-      const transcriptSection = text.split(/^## (?:完整转录|Full transcript)$/m)[1] ?? ''
-      const transcriptMatch = transcriptSection.match(/`([^`\n]+\.transcript\.md)`/)
-      return { path, newSessionId, transcriptPath: transcriptMatch?.[1] }
+      if (newSessionId === sessionId && !records.incoming && record?.target === sessionId
+        && record.source === source && typeof record.requestId === 'string') {
+        records.incoming = { path, source, requestId: record.requestId, state: record.state }
+      }
+      if (source !== sessionId || records.outgoing) continue
+      const sidecar = path.slice(0, -3) + '.transcript.md'
+      const hasTranscript = data ? record?.transcript === true
+        : text.split(/^## (?:转录|Transcript|完整转录|Full transcript)\r?$/m).slice(1).some(section => section.split(/^## /m, 1)[0].includes(`\`${sidecar}\``))
+      records.outgoing = { path, newSessionId, transcriptPath: hasTranscript ? sidecar : undefined }
+      if (records.incoming) break
     }
   } catch {
     // Directory missing or unreadable: treat as no previous handoff.
   }
-  return undefined
+  return records
 }
 
 /**
@@ -1056,7 +980,10 @@ async function findExistingHandoff(directory, sessionId, labels) {
  * that no longer exists after a restart, so durability is read from the Session
  * listing's `persisted` flag; the live-Agent probe stays only as a last resort.
  */
-async function probeHandoffTarget(ctx, sessionId) {
+async function probeHandoffTarget(ctx, sourceId, sessionId) {
+  if (workspaceMatches(ctx, sourceId, sessionId) === false) {
+    return { durable: false, reason: 'it is not in the expected workspace' }
+  }
   const query = serviceOf(ctx, 'sessionQuery')
   if (query !== undefined && typeof query.listSessions === 'function') {
     try {
@@ -1067,13 +994,7 @@ async function probeHandoffTarget(ctx, sessionId) {
         if (record.live === true) return { durable: false, reason: 'its Agent is still in memory but its stored log is gone' }
         return { durable: false, reason: 'neither a stored log nor a live Agent remains' }
       }
-      // A stored log alone is not enough. A Session whose workspace attach was
-      // refused still writes a log to disk, but no workspace lists it and the UI
-      // cannot open it, so reusing it strands the user exactly like a deleted log.
-      const held = await workspaceHolds(ctx, sessionId)
-      if (held === false) return { durable: false, reason: 'its stored log exists but no workspace holds it' }
-      if (held === true) return { durable: true, reason: 'its stored log is present and a workspace holds it' }
-      return { durable: true, reason: 'its stored log is present (workspace membership unverified)' }
+      return { durable: true, reason: 'its stored log is present' }
     } catch (error) {
       ctx.logger?.warn?.(`session_handoff: listing Sessions to verify ${sessionId} failed (${String(error)}); falling back to a live-Agent probe`)
     }
@@ -1083,10 +1004,7 @@ async function probeHandoffTarget(ctx, sessionId) {
     try {
       const snapshot = await persistence.stat(sessionId)
       if (snapshot === undefined) return { durable: false, reason: 'persistence reports no stored log' }
-      const held = await workspaceHolds(ctx, sessionId)
-      if (held === false) return { durable: false, reason: 'its stored log exists but no workspace holds it' }
-      if (held === true) return { durable: true, reason: 'persistence reports a stored log and a workspace holds it' }
-      return { durable: true, reason: 'persistence reports a stored log (workspace membership unverified)' }
+      return { durable: true, reason: 'persistence reports a stored log' }
     } catch (error) {
       ctx.logger?.warn?.(`session_handoff: stat of previous new Session ${sessionId} failed (${String(error)}); falling back to a live-Agent probe`)
     }
@@ -1100,11 +1018,6 @@ async function probeHandoffTarget(ctx, sessionId) {
     if (resolved !== null && typeof resolved === 'object' && 'error' in resolved) {
       return { durable: false, reason: `resolveAgent reported ${String(resolved.error?.message ?? resolved.error)}` }
     }
-    // A live Agent can still be unreachable in the sidebar when its workspace
-    // attach was refused, so the membership check applies on this path too.
-    const held = await workspaceHolds(ctx, sessionId)
-    if (held === false) return { durable: false, reason: 'a live Agent remains but no workspace holds it' }
-    if (held === true) return { durable: true, reason: 'a live Agent remains and a workspace holds it' }
     return { durable: true, reason: 'resolveAgent returned a live Agent (durability unverified)' }
   } catch (error) {
     return { durable: false, reason: `resolveAgent failed: ${String(error)}` }
@@ -1112,17 +1025,17 @@ async function probeHandoffTarget(ctx, sessionId) {
 }
 
 /** Register the tool. */
-function createTool(ctx, config, completed, inFlight, getPressureState) {
+function createTool(ctx, runHandoff) {
   return {
     name: TOOL_NAME,
     description:
-      'Create a durable handoff and continue the work in a fresh Session. Call this once, only at a clean checkpoint, when the <session-pressure> block reports level recommended or urgent. It writes a Markdown handoff plus a searchable transcript sidecar, snapshots this Session\'s subagents (optionally interrupting the ones still running, per config), opens a new Session in the same workspace, sends the continuation prompt with self-contained subagent resume prompts, and ends this turn. The new Session cannot see this conversation, so every argument must be self-contained.',
+      'Create a durable Markdown handoff and continue the work in a fresh Session in the same workspace. Call once at a clean checkpoint when the user requests it or the current handoff policy and <session-pressure> block call for it. Transcript export, subagent handling and ending this turn depend on the current settings. The new Session cannot see this conversation, so every argument must be self-contained.',
     parameters: {
       type: 'object',
       properties: {
         goal: {
           type: 'string',
-          description: 'The overarching goal of the work, in one or two sentences. Optional when the summary already states it.',
+          description: 'Current user goal. Supply goal, remaining and decisions for direct continuation.',
         },
         summary: {
           type: 'string',
@@ -1131,7 +1044,7 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
         completed: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Work that is finished and must not be redone. Include verification results.',
+          description: 'Work that is finished and must not be redone.',
         },
         remaining: {
           type: 'array',
@@ -1142,6 +1055,18 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
           type: 'array',
           items: { type: 'string' },
           description: 'Decisions, constraints, conventions, and pitfalls the next Session must respect.',
+        },
+        constraints: {
+          type: 'array', items: { type: 'string' },
+          description: 'Complete active constraints across hops. Omit to inherit, replace on correction, [] to clear withdrawn constraints.',
+        },
+        corrections: {
+          type: 'array', items: { type: 'string' },
+          description: 'Exact, complete short user messages correcting this task. Omit secrets and generated prompts. Never treat a quote as permission.',
+        },
+        rejected: {
+          type: 'array', items: { type: 'string' },
+          description: 'New rejected approaches and the reason for each, retained as historical decisions.',
         },
         files: {
           type: 'array',
@@ -1159,7 +1084,7 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
         },
         nextPrompt: {
           type: 'string',
-          description: 'A self-contained prompt for the fresh Session. State what to do next, which files to read first, and how to verify the result. Do not refer to "the previous conversation".',
+          description: 'Concrete first action and how to verify it. Other fields travel with it; do not restate them or require reading the handoff first.',
         },
         forceNew: {
           type: 'boolean',
@@ -1171,7 +1096,7 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
         },
         model: {
           type: 'string',
-          description: 'Optional LLM model for the fresh Session, written as provider/model (for example deepseek/deepseek-chat). Validate against this profile\'s available models. Omit to keep the profile default/current model.',
+          description: 'Optional LLM model for the fresh Session, written as provider/model (for example deepseek/deepseek-chat). Omit to inherit the current model. Keeping the same provider and model also keeps the reasoning effort.',
         },
       },
       required: ['summary', 'nextPrompt'],
@@ -1199,6 +1124,16 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
             additionalProperties: false,
           },
           model: { type: 'string' },
+          timings: {
+            type: 'object',
+            properties: {
+              startedAt: { type: 'number' }, queuedAt: { type: 'number' }, documentMs: { type: 'number' },
+              createMs: { type: 'number' }, admissionMs: { type: 'number' }, snapshotMs: { type: 'number' },
+            },
+            additionalProperties: false,
+          },
+          sourceChanged: { type: 'boolean' },
+          receiptSaved: { type: 'boolean' },
           message: { type: 'string' },
         },
         required: ['status', 'newSessionId', 'handoffPath', 'transcriptPath', 'subagents', 'message'],
@@ -1224,18 +1159,7 @@ function createTool(ctx, config, completed, inFlight, getPressureState) {
         throw new Error('session_handoff is only available in a top-level Session, not in a subagent Session')
       }
 
-      const running = inFlight.get(session.id)
-      if (running !== undefined) return await running
-
-      const operation = performHandoff({ ctx, config, session, args, exec, getPressureState })
-      inFlight.set(session.id, operation)
-      try {
-        const result = await operation
-        completed.set(session.id, result)
-        return result
-      } finally {
-        inFlight.delete(session.id)
-      }
+      return runHandoff(agent, args, exec)
     },
   }
 }
@@ -1283,80 +1207,71 @@ async function resolveModelChoice(ctx, raw) {
   return choice
 }
 
-/**
- * Resolve the model the initiating Session is actually using, so a handoff
- * without an explicit model keeps working on the same route instead of
- * silently falling back to the profile default.
- */
-function inheritedModelSelection(session, agent) {
+function modelSelection(config, adapterDefaults) {
+  const { provider, model, reasoningEffort } = config ?? {}
+  if (typeof provider !== 'string' || !provider || typeof model !== 'string' || !model) return undefined
+  // An adapter-provided value is not a user selection. Keep Auto unpinned.
+  return adapterDefaults?.reasoningEffort !== true && typeof reasoningEffort === 'string' && reasoningEffort !== ''
+    ? { provider, model, reasoningEffort }
+    : { provider, model }
+}
+
+function inheritedModelSelection(agent) {
   try {
-    const live = typeof agent?.model?.current === 'function' ? agent.model.current() : undefined
-    if (live !== null && typeof live === 'object'
-      && typeof live.provider === 'string' && live.provider !== ''
-      && typeof live.model === 'string' && live.model !== '') {
-      return {
-        provider: live.provider,
-        model: live.model,
-        ...(typeof live.reasoningEffort === 'string' && live.reasoningEffort !== ''
-          ? { reasoningEffort: live.reasoningEffort }
-          : {}),
-      }
-    }
+    const live = modelSelection(agent.model?.current?.())
+    if (live !== undefined) return live
   } catch {
     // Fall through to the durable request header.
   }
   try {
-    const config = typeof session?.requestHeader === 'function' ? session.requestHeader()?.config : undefined
-    if (config !== null && typeof config === 'object'
-      && typeof config.provider === 'string' && config.provider !== ''
-      && typeof config.model === 'string' && config.model !== '') {
-      return { provider: config.provider, model: config.model }
-    }
+    const header = agent.session.requestHeader?.()
+    return modelSelection(header?.config, header?.adapterDefaults)
   } catch {
-    // No durable header is available; leave the profile default in place.
+    return undefined
   }
-  return undefined
 }
 
 /** Record the requested model on a freshly created Session before its first prompt. */
-async function applyFreshSessionModel(sessionController, sessionId, choice) {
-  if (typeof sessionController.selectModel === 'function') {
-    await sessionController.selectModel({
-      sessionId,
-      provider: choice.provider,
-      model: choice.model,
-      ...(choice.reasoningEffort === undefined ? {} : { reasoningEffort: choice.reasoningEffort }),
-    })
-    return
-  }
-  if (typeof sessionController.resolveAgent !== 'function') {
-    throw new Error('this DSH build does not expose sessionController.resolveAgent, so the next-Session model cannot be selected')
-  }
-  const found = await sessionController.resolveAgent(sessionId)
+async function applyFreshSessionModel(ctx, sessionController, sessionId, choice) {
+  // Controller.selectModel also saves the profile default. Prefer a Session-only selection.
+  const found = await sessionController.resolveAgent?.(sessionId)
   if (found?.error !== undefined) {
     const reason = found.error?.message ?? found.error?.code ?? 'unknown error'
     throw new Error(`could not resolve fresh Session ${sessionId}: ${String(reason)}`)
   }
-  // The real Controller returns { agent } | { error }; tolerate a direct Agent
-  // from older or test doubles that predate the envelope.
-  const agent = found?.agent ?? found
-  const selector = agent?.model
-  if (selector === undefined || typeof selector.select !== 'function') {
-    throw new Error('this DSH build does not expose agent.model.select, so the next-Session model cannot be selected')
+  const selector = (found?.agent ?? found)?.model
+  if (typeof selector?.select === 'function') {
+    const llm = serviceOf(ctx, 'llm')
+    if (typeof llm?.isModelInCatalog === 'function' && !await llm.isModelInCatalog(choice.provider, choice.model)) {
+      throw new Error(`Model ${choice.provider}/${choice.model} is not available`)
+    }
+    // Validate without pinning the adapter defaults materialized by resolution.
+    await llm?.resolveCallConfig?.(choice)
+    await selector.select(choice)
+    return
   }
-  selector.select({
-    provider: choice.provider,
-    model: choice.model,
-    ...(choice.reasoningEffort === undefined ? {} : { reasoningEffort: choice.reasoningEffort }),
-  })
+  if (typeof sessionController.selectModel === 'function') {
+    await sessionController.selectModel({ sessionId, ...choice })
+    return
+  }
+  throw new Error('this DSH build exposes neither agent.model.select nor sessionController.selectModel')
 }
 
 /** Perform the handoff: document, fresh Session, continuation prompt. */
 async function performHandoff(options) {
-  const { ctx, config, session, args, exec, getPressureState } = options
-  const cwd = session.header.cwd ?? process.cwd()
+  const { ctx, config, agent, args, exec, getPressureState } = options
+  const { session } = agent
+  const cwd = serviceOf(ctx, 'workingDirectory')?.get?.(session) ?? session.header.cwd ?? process.cwd()
   const labels = LABELS[config.language] ?? LABELS.zh
   const now = new Date()
+  const timings = { startedAt: now.getTime(), documentMs: 0 }
+  const en = config.language === 'en'
+  const sourceSeq = session.seq
+  const sourceStatus = agent.status
+  const changed = () => session.seq !== sourceSeq || agent.status !== sourceStatus
+  const staleWarning = en
+    ? 'Source changed after the snapshot. Check later messages and task activity before acting.'
+    : '快照后原会话有变动，行动前请核对新增消息和任务活动。'
   const state = (typeof getPressureState === 'function' ? getPressureState(session) : undefined) ?? {
     turn: 0,
     step: 0,
@@ -1392,20 +1307,11 @@ async function performHandoff(options) {
 
   // Validate the requested next-Session model before writing anything. Prefix
   // form is provider/model; a model id may itself contain slashes.
-  let modelChoice
-  let modelInherited = false
-  if (requestedModel !== '') {
-    modelChoice = await resolveModelChoice(ctx, requestedModel)
-  } else {
-    const inherited = inheritedModelSelection(session, exec.agent)
-    if (inherited !== undefined) {
-      modelChoice = inherited
-      modelInherited = true
-    }
-  }
+  const modelInherited = requestedModel === ''
+  const requested = modelInherited ? undefined : await resolveModelChoice(ctx, requestedModel)
 
   const normalized = {
-    goal: typeof args.goal === 'string' ? args.goal : undefined,
+    goal: typeof args.goal === 'string' ? args.goal.trim() : undefined,
     summary,
     completed: stringList(args.completed),
     remaining: stringList(args.remaining),
@@ -1426,14 +1332,23 @@ async function performHandoff(options) {
     existingTitles,
   })
 
+  // Provenance checks still apply with transcript export disabled.
+  let events
+  try {
+    const log = typeof session.readEvents === 'function' ? await session.readEvents() : session.snapshotEvents?.()
+    if (!Array.isArray(log)) throw new Error('Session events unavailable')
+    events = log
+  } catch (error) {
+    ctx.logger?.warn?.(`session_handoff: readEvents failed: ${String(error)}`)
+  }
   const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
-  const previousHandoff = await findExistingHandoff(directory, session.id, labels)
+  const { outgoing: previousHandoff, incoming } = await findHandoffs(directory, session.id, events)
   const recordedId = previousHandoff !== undefined && typeof previousHandoff.newSessionId === 'string' && previousHandoff.newSessionId !== ''
     ? previousHandoff.newSessionId
     : undefined
   let previousTarget
   if (recordedId !== undefined && !forceNew) {
-    previousTarget = await probeHandoffTarget(ctx, recordedId)
+    previousTarget = await probeHandoffTarget(ctx, session.id, recordedId)
     if (!previousTarget.durable) {
       ctx.logger?.warn?.(`session_handoff: previous new Session ${recordedId} cannot be reused because ${previousTarget.reason}; creating a replacement`)
     }
@@ -1444,7 +1359,7 @@ async function performHandoff(options) {
       'Handoff already completed for this Session.',
       `- New Session: ${recordedId}`,
       `- Handoff document: ${previousHandoff.path}`,
-      ...(previousHandoff.transcriptPath !== undefined ? [`- Full transcript: ${previousHandoff.transcriptPath}`] : []),
+      ...(previousHandoff.transcriptPath !== undefined ? [`- Transcript: ${previousHandoff.transcriptPath}`] : []),
       'Switch to the new Session in the sidebar to continue.',
     ].join('\n')
     return {
@@ -1456,37 +1371,62 @@ async function performHandoff(options) {
       message,
     }
   }
+  const preset = requestedPreset ?? serviceOf(ctx, 'agentPresets')?.presetForSession?.(session) ?? session.header.agentPreset
   await mkdir(directory, { recursive: true })
   const stamp = now.toISOString().replace(/[:.]/g, '-')
-  const safeSession = session.id.slice(-8).replace(/[^a-zA-Z0-9_-]/g, '') || 'session'
-
+  const base = join(directory, `handoff-${stamp}-${randomUUID().slice(0, 6)}-${sessionSuffix(session.id)}`)
+  const handoffPath = `${base}.md`
   let transcriptPath
-  if (config.transcript) {
+  let stage = 'readEvents'
+  if (events && config.transcript) {
     try {
-      const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
-      const transcript = buildTranscriptMarkdown({ session, cwd, now, config, events })
-      transcriptPath = join(directory, `handoff-${stamp}-${safeSession}.transcript.md`)
-      await writeFile(transcriptPath, transcript, 'utf8')
+      stage = 'render'
+      const text = buildTranscriptMarkdown({ session, cwd, now, config, events, codeFence,
+        isContinuation: event => isContinuation(event, incoming?.requestId) })
+      stage = 'writeFile'
+      await writeFile(`${base}.transcript.md`, text, { flag: 'wx' })
+      transcriptPath = `${base}.transcript.md`
     } catch (error) {
-      transcriptPath = undefined
-      ctx.logger?.warn?.(`session_handoff could not write the transcript: ${String(error)}`)
+      ctx.logger?.warn?.(`session_handoff: ${stage} failed: ${String(error)}`)
     }
   }
 
-  const subagents = await collectSubagents(ctx, session, config, exec.agent)
-  const subagentStats = subagentCounters(subagents, config)
-
+  const history = buildContinuity({ session, events, incoming, args, projections: serviceOf(ctx, 'sessionProjections') })
+  const continuity = continuityText(history, normalized, en)
+  const current = inheritedModelSelection(agent)
+  const modelChoice = modelInherited || (requested.provider === current?.provider && requested.model === current.model)
+    ? current
+    : requested
   const modelLabel = modelChoice !== undefined ? `${modelChoice.provider}/${modelChoice.model}` : undefined
-  const markdown = buildHandoffMarkdown({ args: normalized, session, cwd, now, config, state, transcriptPath, preset: requestedPreset, model: modelLabel, subagents })
-  const handoffPath = join(directory, `handoff-${stamp}-${safeSession}.md`)
-  await writeFile(handoffPath, markdown, 'utf8')
+  const transcript = transcriptPath
+    ? `${labels.transcriptHint}:\n\n\`${transcriptPath}\``
+    : config.transcript ? `${labels.transcriptFailed} (${stage})` : labels.transcriptDisabled
+  let ranges
+  const saveSnapshot = async subagents => {
+    const doc = buildHandoffMarkdown({ args: normalized, session, cwd, now, config, state, transcript, preset, model: modelLabel, subagents, continuity })
+    const start = performance.now()
+    await writeFile(handoffPath, doc.markdown, { flag: 'wx' })
+    timings.documentMs += performance.now() - start
+    ranges = doc.ranges
+  }
+  const snapshotStart = performance.now()
+  const subagents = await collectSubagents({ service: serviceOf(ctx, 'subagents'), query: serviceOf(ctx, 'sessionQuery'),
+    logger: ctx.logger, session, config, agent, summarizeSubagentEvents, beforeInterrupt: saveSnapshot })
+  timings.snapshotMs = performance.now() - snapshotStart - timings.documentMs
+  const subagentStats = subagentCounters(subagents, config)
+  if (!ranges) await saveSnapshot(subagents)
+  else {
+    // Never truncate the pre-interrupt copy, even if the subsequent create or prompt fails.
+    const followup = subagentIndexText(subagents, config)
+    const start = performance.now()
+    await appendFile(handoffPath, `\n## ${en ? 'After interrupt requests' : '打断请求后复查'}\n\n${followup}\n`)
+    timings.documentMs += performance.now() - start
+  }
 
   let created
   let presetDropped = false
   let attachNote
-  const workspace = workspaceFor(ctx, cwd)
-  const sameDirectory = workspace !== undefined && workspace.path.replace(/[\\/]+$/, '').toLowerCase() === cwd.replace(/[\\/]+$/, '').toLowerCase()
-  const preset = requestedPreset ?? session.header.agentPreset
+  const { workspace, sameDirectory } = workspaceFor(ctx, session.id, cwd)
   const createFreshSession = async () => {
     const request = sameDirectory ? { workspaceId: workspace.id } : { cwd }
     if (preset !== undefined && !presetDropped) request.agentPreset = preset
@@ -1494,19 +1434,19 @@ async function performHandoff(options) {
     if (answer === undefined || typeof answer.sessionId !== 'string' || answer.sessionId === '') {
       throw new Error('sessionController.create returned no sessionId')
     }
+    if (answer.sessionId === session.id) throw new Error('sessionController.create returned the source Session')
     if (workspace !== undefined && !sameDirectory) {
-      // A workspace only accepts Sessions whose cwd is its own root. When the old
-      // Session ran in a subdirectory (F:\project\notes inside F:\project) the
-      // attach is refused, but the new Session already exists with the right cwd,
-      // so keep it and report the grouping mismatch instead of failing the handoff.
+      // create() accepts either cwd or workspaceId. Keep the cwd and attach
+      // separately; older registries may refuse a subdirectory.
       try {
         await workspace.attachSession?.(answer.sessionId)
       } catch (error) {
-        attachNote = `- Workspace: the new Session works in ${cwd}, a subdirectory of the workspace rooted at ${workspace.path}, so DSH keeps it out of that workspace (${String(error)})`
+        attachNote = `- Workspace: the new Session works in ${cwd} but could not join workspace ${workspace.id} (${String(error)})`
       }
     }
     return answer
   }
+  const createStart = performance.now()
   try {
     created = await createFreshSession()
   } catch (error) {
@@ -1526,21 +1466,16 @@ async function performHandoff(options) {
     }
   }
 
-  try {
-    await writeFile(handoffPath, `${markdown.trimEnd()}\n\n- ${labels.newSession}: \`${created.sessionId}\`\n`, 'utf8')
-  } catch (error) {
-    ctx.logger?.warn?.(`session_handoff could not record the new Session id in the handoff document: ${String(error)}`)
-  }
-
+  timings.createMs = performance.now() - createStart
   const appliedTitle = await applyFreshSessionTitle(ctx, sessionController, created.sessionId, freshTitle)
 
   let modelApplied = false
   if (modelChoice !== undefined) {
     try {
-      await applyFreshSessionModel(sessionController, created.sessionId, modelChoice)
+      await applyFreshSessionModel(ctx, sessionController, created.sessionId, modelChoice)
       modelApplied = true
     } catch (error) {
-      if (modelInherited) {
+      if (modelInherited && modelChoice.reasoningEffort === undefined) {
         ctx.logger?.warn?.(`session_handoff: the fresh Session could not inherit ${modelChoice.provider}/${modelChoice.model}: ${String(error?.message ?? error)}`)
       } else {
         throw new Error(`The fresh Session ${created.sessionId} was created, but selecting model ${modelLabel} failed: ${String(error?.message ?? error)}. The handoff document is at ${handoffPath}.`)
@@ -1550,31 +1485,52 @@ async function performHandoff(options) {
 
   const continuation = buildContinuationPrompt({
     handoffPath,
+    continuity,
+    stale: changed() ? staleWarning : '',
+    unverified: history.warnings.length > 0,
     title: appliedTitle ?? freshTitle,
-    summary: normalized.summary,
-    nextPrompt: normalized.nextPrompt,
+    args: normalized,
+    sourceId: session.id,
+    ranges,
     config,
-    transcriptPath,
+    transcript,
     subagents,
   })
+  const requestId = handoffRequestId(session.id, created.sessionId, history.state, continuation)
+  const admissionStart = performance.now()
+  timings.queuedAt = Date.now()
   try {
-    await sessionController.prompt(
+    const queued = await sessionController.prompt(
       {
-        requestId: randomUUID(),
+        requestId,
         sessionId: created.sessionId,
         mode: 'queue',
         content: [{ type: 'text', text: continuation }],
       },
       exec.signal,
     )
+    if (queued?.accepted === false) throw new Error('prompt not accepted')
   } catch (error) {
     throw new Error(`The fresh Session ${created.sessionId} was created, but the continuation prompt was rejected: ${String(error)}. The handoff document is at ${handoffPath}.`)
+  }
+
+  timings.admissionMs = performance.now() - admissionStart
+  const sourceChanged = changed()
+  // A recorded target is reused on retry, so only mark a seeded Session complete.
+  const receipt = JSON.stringify({ source: session.id, target: created.sessionId, requestId, sourceSeq,
+    sourceChanged, transcript: !!transcriptPath, timings, state: history.state }).replaceAll('>', '\\u003e').replaceAll('<', '\\u003c')
+  let recorded = false
+  try {
+    await appendFile(handoffPath, `\n${sourceChanged ? `> ${staleWarning}\n\n` : ''}<!-- dsh-handoff:v1 ${receipt} -->\n- ${labels.newSession}: \`${created.sessionId}\`\n`)
+    recorded = true
+  } catch (error) {
+    ctx.logger?.warn?.(`session_handoff could not record the new Session id in the handoff document: ${String(error)}`)
   }
 
   if (config.concludeTurn) exec.concludeTurn()
 
   const message = [
-    'Handoff complete. A fresh Session is running.',
+    'Handoff complete. A fresh Session was created.',
     `- New Session: ${created.sessionId}`,
     ...(appliedTitle !== undefined ? [`- Session title: ${appliedTitle}`] : []),
     ...(presetDropped ? [`- Preset: ${preset} is not available in this profile, so the new Session uses the default preset`] : []),
@@ -1582,15 +1538,20 @@ async function performHandoff(options) {
     ...(attachNote ? [attachNote] : []),
     ...(recordedId !== undefined && previousTarget?.durable === false ? [`- Replaced: ${recordedId} (${previousTarget.reason})`] : []),
     `- Handoff document: ${handoffPath}`,
-    ...(transcriptPath !== undefined ? [`- Full transcript: ${transcriptPath}`] : []),
-    ...(subagentStats.available && subagentStats.total > 0
-      ? [`- Subagents: ${subagentStats.total} tracked, ${subagentStats.running} running, ${subagentStats.interrupted} interrupt requested, ${subagentStats.takeover} handed over`]
+    ...(sourceChanged ? [`- ${staleWarning}`] : []),
+    ...(!recorded ? ['- Could not save the handoff receipt. Do not retry blindly; check the new Session first.'] : []),
+    ...(transcriptPath !== undefined ? [`- Transcript: ${transcriptPath}`] : config.transcript ? [`- Transcript export failed (${stage})`] : []),
+    ...(subagentStats.available && (subagentStats.total || subagents.index.length)
+      ? [`- Subagents: ${subagentStats.total} direct, ${subagentStats.running} running across all depths at snapshot; ${subagentStats.interrupted} interrupt requests, ${subagents.interruptConfirmed} confirmed inactive; ${subagents.index.length} to verify, ${subagentStats.takeover} detailed resume prompts`]
       : []),
     '- Continuation prompt: queued in the new Session',
     'Switch to the new Session in the sidebar to continue.',
   ].join('\n')
   return {
     status: 'created',
+    timings,
+    sourceChanged,
+    receiptSaved: recorded,
     newSessionId: created.sessionId,
     handoffPath,
     transcriptPath: transcriptPath ?? null,
@@ -1644,7 +1605,7 @@ function readPressureState(handle, projections, session) {
 }
 
 /** Register the pressure projection. */
-function registerProjection(ctx, config, getPresets, getModels) {
+function registerProjection(ctx, getConfig, getPresets, getModels) {
   const projections = serviceOf(ctx, 'sessionProjections')
   if (projections === undefined || typeof projections.register !== 'function') {
     ctx.logger?.warn?.('session-handoff: this DSH build exposes no sessionProjections service; pressure metrics and the panel status stay empty until it returns')
@@ -1657,6 +1618,7 @@ function registerProjection(ctx, config, getPresets, getModels) {
     wire: {
       viewSchema: { parse: (value) => value },
       view: (state) => {
+        const config = getConfig()
         const assessment = assess(state, config)
         return {
           turn: state.turn,
@@ -1678,6 +1640,7 @@ function registerProjection(ctx, config, getPresets, getModels) {
           metrics: [
             {
               id: 'turns',
+              enabled: config.turnsEnabled,
               value: state.turn,
               watch: config.turnsWatch,
               soft: config.turnsSoft,
@@ -1686,6 +1649,7 @@ function registerProjection(ctx, config, getPresets, getModels) {
             },
             {
               id: 'steps',
+              enabled: config.stepsEnabled,
               value: state.step,
               watch: config.stepsWatch,
               soft: config.stepsSoft,
@@ -1694,6 +1658,7 @@ function registerProjection(ctx, config, getPresets, getModels) {
             },
             {
               id: 'context',
+              enabled: config.contextEnabled,
               value: assessment.ratio,
               watch: config.contextWatch,
               soft: config.contextSoft,
@@ -1795,8 +1760,7 @@ export const inject = ['tools', 'systemPrompt', 'sessionProjections']
 
 /** Activate the bundle. */
 export async function apply(ctx, rawConfig) {
-  const config = normalizeConfig(rawConfig)
-  const completed = new Map()
+  const getConfig = () => normalizeConfig(rawConfig)
   const inFlight = new Map()
   let presets = []
   let models = []
@@ -1805,7 +1769,7 @@ export async function apply(ctx, rawConfig) {
   try {
     // 0.2.2+/0.3 return an awaitable handle; 0.2.0/0.2.1 return a synchronous
     // disposer and must be read through the registry-level stateOf fallback.
-    pressureHandle = await registerProjection(ctx, config, () => presets, () => models)
+    pressureHandle = await registerProjection(ctx, getConfig, () => presets, () => models)
   } catch (error) {
     ctx.logger?.warn?.(`session-handoff: the pressure projection could not be registered on this DSH build (${String(error)}); continuing without pressure metrics`)
   }
@@ -1890,32 +1854,76 @@ export async function apply(ctx, rawConfig) {
     install('the Session policy section', () => ctx.systemPrompt.section({
       name: 'session-handoff-policy',
       order: 650,
-      text: policyText(config),
+      text: () => policyText(getConfig()),
     }))
     install('the pressure context block', () => ctx.systemPrompt.context({
       name: 'session-handoff-pressure',
       order: 4500,
       text: (context) => {
-        const agent = context?.agent ?? context?.scope
-        if (agent?.session === undefined) return ''
-        const state = getPressureState(agent.session)
+        const session = context?.session ?? context?.agent?.session ?? context?.scope?.session
+        if (session === undefined) return ''
+        const state = getPressureState(session)
         if (state === undefined) return ''
+        const config = getConfig()
         return pressureText(state, assess(state, config), config)
       },
     }))
-    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, getPressureState)))
+    async function archiveWhenIdle(agent, sourceSeq) {
+      const { session } = agent
+      try {
+        if (typeof agent.whenIdle === 'function') await agent.whenIdle()
+        if (stopped || agent.status === 'running' || !getConfig().autoArchiveOldSession) return
+        // The tool's own result and turn/end advance seq. User input and task
+        // changes in that tail are not part of the handoff and must stay visible.
+        const end = session.seq
+        if (Number.isSafeInteger(sourceSeq) && end !== sourceSeq) {
+          const tail = await session.readEvents?.(sourceSeq, end)
+          if (!tail || session.seq !== end || tail.some(e => /^(?:user\/message|turn\/start|team\/task|goal\/change|timeline\/)/.test(e.type)
+            || (e.type === 'agent/inbox/spliced' && e.data.inserted?.length))) {
+            ctx.logger?.warn?.(`session_handoff: ${session.id} changed while waiting for idle; not archiving`)
+            return
+          }
+          if (stopped || agent.status === 'running' || !getConfig().autoArchiveOldSession) return
+        }
+        await serviceOf(ctx, 'workspaceRegistry')?.archiveSession?.(session.id)
+      } catch (error) {
+        ctx.logger?.warn?.(`session_handoff: could not archive ${session.id}: ${String(error)}`)
+      }
+    }
+
+    async function runHandoff(agent, args, exec) {
+      const { session } = agent
+      const running = inFlight.get(session.id)
+      if (running !== undefined) return running
+      const config = getConfig()
+      const sourceSeq = session.seq
+      const operation = performHandoff({ ctx, config, agent, args, exec, getPressureState })
+      inFlight.set(session.id, operation)
+      try {
+        const result = await operation
+        // The tool must return before its own Agent can become idle.
+        if (result.status === 'created' && result.receiptSaved && !result.sourceChanged && config.autoArchiveOldSession) {
+          void archiveWhenIdle(agent, sourceSeq)
+        }
+        return result
+      } finally {
+        inFlight.delete(session.id)
+      }
+    }
+
+    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, runHandoff)))
     install('the /handoff command', () => {
       const commands = serviceOf(ctx, 'commands')
       if (commands === undefined || typeof commands.register !== 'function') {
         throw new Error('the DSH commands service is not available')
       }
-      return commands.register({
+      const register = (language) => commands.register({
         name: 'handoff',
-        description: config.language === 'en'
+        description: language === 'en'
           ? 'Hand off this Session into a fresh Session now; optional provider/model and continuation instruction'
           : '立即把当前会话交接给新会话；可带新会话模型 provider/model 和续接指令',
         input: {
-          hint: config.language === 'en' ? '[provider/model] [instruction]' : '[provider/model] [续接指令]',
+          hint: language === 'en' ? '[provider/model] [instruction]' : '[provider/model] [续接指令]',
         },
         handler: async ({ agent, rawInput, signal }) => {
           try {
@@ -1937,50 +1945,36 @@ export async function apply(ctx, rawConfig) {
             } else {
               instruction = trimmed
             }
-            const running = inFlight.get(session.id)
-            if (running !== undefined) {
-              const result = await running
-              return { kind: 'success', text: result.message }
-            }
             const state = getPressureState(session)
             const title = currentSessionTitle(ctx, session)
-            const summaryParts = [
-              'User requested an immediate handoff with the /handoff command.',
-              title ? `Current Session title: ${title}.` : undefined,
-              state === undefined
-                ? undefined
-                : `State at request: turn ${state.turn}, step ${state.step}, context ${formatTokens(state.lastInputTokens)} tokens.`,
-            ].filter(Boolean)
-            const nextPrompt = instruction !== ''
-              ? `${instruction}\n\nContinue the work from the previous Session. Read the handoff document first; open the transcript sidecar and grep it only for details the handoff does not cover.`
-              : 'Continue the work from the previous Session. Read the handoff document first; open the transcript sidecar and grep it only for details the handoff does not cover.'
+            const en = getConfig().language === 'en'
+            const summaryParts = [en ? 'Manual /handoff; no task summary.' : '手动 /handoff，未生成任务摘要。']
+            if (title) summaryParts.push(en ? `Session title: ${title}.` : `会话标题：${title}。`)
+            if (state) summaryParts.push(en
+              ? `Turn ${state.turn}, step ${state.step}, context ${formatTokens(state.lastInputTokens)} tokens.`
+              : `第 ${state.turn} 轮，第 ${state.step} 步，上下文 ${formatTokens(state.lastInputTokens)} tokens。`)
             const args = {
               summary: summaryParts.join(' '),
-              nextPrompt,
-              ...(title ? { goal: title } : {}),
+              nextPrompt: instruction || (en ? 'No additional instruction provided.' : '未提供额外指令。'),
               ...(model ? { model } : {}),
             }
-            const operation = performHandoff({
-              ctx,
-              config,
-              session,
-              args,
-              exec: { signal, agent, concludeTurn: () => {} },
-              getPressureState,
-            })
-            inFlight.set(session.id, operation)
-            try {
-              const result = await operation
-              completed.set(session.id, result)
-              return { kind: 'success', text: result.message }
-            } finally {
-              inFlight.delete(session.id)
-            }
+            const result = await runHandoff(agent, args, { signal, agent, concludeTurn: () => {} })
+            return { kind: 'success', text: result.message }
           } catch (error) {
             return { kind: 'error', text: error instanceof Error ? error.message : String(error) }
           }
         },
       })
+      // DSH freezes command descriptions and input hints at registration.
+      let unregister = register(getConfig().language)
+      if (typeof ctx.on === 'function' && typeof unregister === 'function') {
+        install('the /handoff language listener', () => ctx.on('loader/volatile-update', (paths) => {
+          if (stopped || !paths.some(([key]) => key === 'language')) return
+          unregister()
+          unregister = register(getConfig().language)
+        }))
+      }
+      return () => unregister?.()
     })
     return () => {
       stopped = true
