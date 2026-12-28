@@ -21,10 +21,9 @@
 
 - 官方目录 PR：**#11897 已于 2026-11-04 00:56（+08:00）合并**，条目 `data/plugins/BlueOcean3214__dsh-handoff-session.yml` 已进 `awesome-dsh-plugin`；官方「发现」页与 `dsh-market` 面板（`https://awesome-dsh-plugin.com/plugins.json`）都能搜到，详情页 `https://awesome-dsh-plugin.com/p/BlueOcean3214/dsh-handoff-session/`。后续改标题/分类直接给该 YAML 提小 PR 即可，不用重发 npm。
 - `screenshots.json`：已在仓库根声明 `assets/screenshots/panel.png` 与 `assets/screenshots/subagents.png`，官方目录下次 nightly 构建自动收录。
-- `engines`（0.9.6 起）：`engines.dsh` 为 `>=0.2.0-rc.2 <0.4.0-0`（覆盖 0.2.0-rc.2 起的 0.2.x 与 0.3.x 预发布/正式版，挡住 0.4.0）；`engines.node` 为 `>=20`。当前真机验证版本是 DSH 桌面版 `0.3.0-rc.2`，0.2.0/0.2.1 的同步投影 API 由 `selftest.mjs` 模拟覆盖。
+- `engines`（0.9.6 至 0.10.1）：`engines.dsh` 为 `>=0.2.0-rc.2 <0.4.0-0`，`engines.node` 为 `>=20`。该阶段真机验证版本是 DSH 桌面版 `0.3.0-rc.2`，0.2.0/0.2.1 的同步投影 API 由 `selftest.mjs` 模拟覆盖。0.10.2 的本地兼容性验证见[验证记录](verification.md)。
 - 交接时新会话的 preset：取 `agentPreset` 参数，没给就沿用旧会话的 preset。若该 preset 在当前 profile 已不存在（升级 DSH 或改过预设名），会**自动去掉 preset 重试一次**，用 profile 默认预设开新会话，并在返回消息里写明；这正是 0.9.0 及更早版本「交接失败、开不了新会话」的主因。
 
 > 发布细节：`npm publish` 首次上传返回 `202` + “being processed”，registry 里先出现一个 `0.0.0-stage` 占位版本，这次约 1 分钟后 `dist-tags.latest` 才变成 `0.6.1`——这是 npm 的暂存机制，不是失败。账号开了 2FA 时用带 bypass-2FA 的 granular token 发布。从 0.9.0 那次起，用户要求把这颗 token 常驻在 `C:\Users\Santuo\.npmrc`（`//registry.npmjs.org/:_authToken=npm_…`），所以以后发版直接 `npm publish` 即可；注意旧 token 会静默变成 `401 Unauthorized`（响应体为空），先 `npm whoami` 确认再发。
 >
 > 注意：npm 包内那份 `market/index.json` 的 `publishTimestamp` 是发布前生成时估的（`1793687327`，差 66 秒），仓库里的那份才是 registry 的真实时间（`1793687393`）。索引现在从 Git 托管，所以以后不用再为此重发版本。
-

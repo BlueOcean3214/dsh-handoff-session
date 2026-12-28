@@ -7,8 +7,8 @@
  * off. The primary action puts a handoff request into the composer and sends
  * it, so the model can decide the exact checkpoint itself.
  *
- * No host RPC: the projection is the read path, and InputActions is the write
- * path. That keeps this half usable from an ordinary bundle.
+ * The dock uses the projection and InputActions. The bundle settings page
+ * edits the Host entry through DSH's shared configuration form.
  */
 
 window.__ModuleLoader__.load({
@@ -36,15 +36,72 @@ window.__ModuleLoader__.load({
     const DICT = {
       zh: {
         title: '会话交接',
+        behavior: '交接方式',
+        autoHandoff: '自动交接',
+        autoHint: '关闭后仍可使用 /handoff 或面板中的「现在交接」。',
+        autoOpenNewSession: '自动切换到新会话',
+        openHint: '模型完成交接后切换。直接使用 /handoff 时需手动打开。',
+        autoArchiveOldSession: '交接后自动归档旧会话',
+        archiveHint: '续接提示入队后，等旧会话空闲再尝试归档。归档会取消置顶，保留历史记录。',
+        concludeTurn: '交接成功后结束当前轮次',
+        language: '交接文档与续接指令语言',
+        handoffDir: '交接目录',
+        dirHint: '相对于会话工作目录，也可填写绝对路径。',
+        template: '「现在交接」提示词',
+        templateHint: '面板中为本设备设置的提示词优先。最多 4000 个字符。',
+        thresholds: '压力阈值',
+        turnsEnabled: '轮数阈值',
+        stepsEnabled: '步数阈值',
+        contextEnabled: '上下文阈值',
+        contextHint: '同时控制上下文占比、Token 数和缓存未命中时的增幅。',
+        thresholdHint: '仅启用的指标参与压力判断。关闭后仍保留统计和已保存的阈值。占比用 0 到 1 表示，例如 0.6 代表 60%。',
+        thresholdOff: '阈值已关闭',
+        manual: '仅手动交接',
+        manualDesc: '所有压力阈值均已关闭。仍可在此交接或使用 /handoff。',
+        metric: '指标',
+        ratioLabel: '上下文占比',
+        tokensLabel: '上下文 Token 数',
+        coldCacheBoost: '缓存未命中时的增幅',
+        cacheHint: '命中率越低，越早提示。设为 0 关闭，最大为 4。',
+        transcriptGroup: '会话转录',
+        transcript: '另存可检索的转录',
+        transcriptMaxChars: '转录字符上限',
+        lengthHint: '10,000 至 2,000,000，超出时省略中间部分。',
+        transcriptToolOutput: '包含工具结果',
+        toolOutputHint: '关闭后，转录仍会记录工具调用参数。',
+        transcriptReasoning: '包含推理内容',
+        subagentGroup: '子智能体',
+        subagents: '交接时的处理方式',
+        off: '不记录',
+        keep: '只记录，不打断',
+        interrupt: '记录并请求打断',
+        subagentTakeover: '为未完成的任务生成接手提示词',
+        subagentMaxItems: '详细记录数量上限',
+        itemsHint: '仅记录直属子智能体，范围 0 至 50。',
+        subagentChars: '任务或进度摘录字符上限',
+        excerptHint: '每项 200 至 8000 个字符。',
+        settingsLoading: '正在读取设置…',
+        settingsUnavailable: '无法读取设置，请确认会话交接组件已启用。',
+        readOnly: '当前配置为只读。',
+        badOrder: '{metric}应满足：留意 ≤ 建议交接 ≤ 尽快交接。',
+        badDir: '请填写交接目录。',
+        changedElsewhere: '配置已在其他地方更新。请放弃更改，按最新设置重新编辑。',
+        saveFailed: '保存失败，未保存的修改已保留。请检查设置后重试。',
+        discard: '放弃更改',
+        saveChanges: '保存更改',
+        saving: '正在保存…',
+        saved: '已保存',
+        unsaved: '有未保存的更改',
+        inactiveEdits: '已关闭的指标只保留原值。要保存修改，请先重新启用。',
         subtitle: '长会话的健康检查',
         health: '健康',
         watch: '留意',
         recommended: '建议交接',
         urgent: '尽快交接',
-        healthDesc: '会话还年轻，继续干活就好。',
-        watchDesc: '上下文开始变长，留一个干净的检查点。',
-        recommendedDesc: '现在适合在下一个检查点交接，避免后半程开始漏细节。',
-        urgentDesc: '上下文已经很重，建议尽快收尾当前动作并交接。',
+        healthDesc: '已启用的指标均未达到留意阈值。',
+        watchDesc: '有指标达到留意阈值，请在下一个检查点记录进展。',
+        recommendedDesc: '建议在下一个检查点交接。',
+        urgentDesc: '请完成当前动作后尽快交接。',
         context: '上下文',
         turns: '轮数',
         steps: '步数',
@@ -90,16 +147,73 @@ window.__ModuleLoader__.load({
         promptReset: '恢复默认',
       },
       en: {
+        behavior: 'Handoff behavior',
+        autoHandoff: 'Automatic handoff',
+        autoHint: 'When off, you can still use /handoff or Hand off now.',
+        autoOpenNewSession: 'Switch to the new session automatically',
+        openHint: 'Applies to model-initiated handoffs. Open the session manually after /handoff.',
+        autoArchiveOldSession: 'Automatically archive the old session after handoff',
+        archiveHint: 'Once the continuation prompt is queued, the plugin tries to archive the old session when idle. Archiving unpins it but keeps its history.',
+        concludeTurn: 'End the current turn after a successful handoff',
+        language: 'Document and continuation language',
+        handoffDir: 'Handoff directory',
+        dirHint: 'Relative to the session working directory, or an absolute path.',
+        template: 'Hand off now instruction',
+        templateHint: 'A device-specific instruction in the panel takes priority. Up to 4,000 characters.',
+        thresholds: 'Pressure thresholds',
+        turnsEnabled: 'Turn thresholds',
+        stepsEnabled: 'Step thresholds',
+        contextEnabled: 'Context thresholds',
+        contextHint: 'Controls context ratio, token count and cold cache boost together.',
+        thresholdHint: 'Only enabled metrics affect pressure. Turning them off keeps the counts and saved thresholds. Enter a ratio from 0 to 1, e.g. 0.6 for 60%.',
+        thresholdOff: 'Thresholds off',
+        manual: 'Manual handoff only',
+        manualDesc: 'All pressure thresholds are off. You can still hand off here or use /handoff.',
+        metric: 'Metric',
+        ratioLabel: 'Context ratio',
+        tokensLabel: 'Context tokens',
+        coldCacheBoost: 'Cold cache boost',
+        cacheHint: 'A lower hit rate raises pressure sooner. Set to 0 to disable. Maximum: 4.',
+        transcriptGroup: 'Session transcript',
+        transcript: 'Save a searchable transcript',
+        transcriptMaxChars: 'Transcript character limit',
+        lengthHint: '10,000 to 2,000,000. The middle is omitted if the limit is exceeded.',
+        transcriptToolOutput: 'Include tool results',
+        toolOutputHint: 'The transcript still records tool call arguments when this is off.',
+        transcriptReasoning: 'Include reasoning',
+        subagentGroup: 'Subagents',
+        subagents: 'At handoff',
+        off: 'Ignore',
+        keep: 'Record only',
+        interrupt: 'Record and request interruption',
+        subagentTakeover: 'Write resume instructions for unfinished tasks',
+        subagentMaxItems: 'Maximum detailed entries',
+        itemsHint: 'Direct subagents only, from 0 to 50.',
+        subagentChars: 'Task or progress excerpt length',
+        excerptHint: '200 to 8,000 characters per field.',
+        settingsLoading: 'Loading settings…',
+        settingsUnavailable: 'Settings unavailable. Check that the Session Handoff component is enabled.',
+        readOnly: 'These settings are read-only.',
+        badOrder: '{metric}: thresholds must not decrease from left to right.',
+        badDir: 'Enter a handoff directory.',
+        changedElsewhere: 'Settings changed elsewhere. Discard changes to edit the latest values.',
+        saveFailed: 'Could not save. Your edits are still here. Check the settings and try again.',
+        discard: 'Discard changes',
+        saveChanges: 'Save changes',
+        saving: 'Saving…',
+        saved: 'Saved',
+        unsaved: 'Unsaved changes',
+        inactiveEdits: 'Disabled metrics keep their saved values. Re-enable them to save edits.',
         title: 'Session handoff',
         subtitle: 'A health check for long conversations',
         health: 'Healthy',
         watch: 'Watch',
         recommended: 'Handoff recommended',
         urgent: 'Handoff soon',
-        healthDesc: 'This conversation is still young. Keep working.',
-        watchDesc: 'Context is growing. Keep the next clean checkpoint in mind.',
-        recommendedDesc: 'A good moment to hand off at the next checkpoint, before details start slipping.',
-        urgentDesc: 'Context is heavy. Wrap up the current atomic step and hand off soon.',
+        healthDesc: 'All enabled metrics are below their watch thresholds.',
+        watchDesc: 'A metric has reached its watch threshold. Record your progress at the next checkpoint.',
+        recommendedDesc: 'Consider handing off at the next checkpoint.',
+        urgentDesc: 'Finish the current step and hand off as soon as possible.',
         context: 'Context',
         turns: 'Turns',
         steps: 'Steps',
@@ -146,11 +260,190 @@ window.__ModuleLoader__.load({
       },
     }
 
+    const metrics = [
+      ['turns', 'turns', 'turnsEnabled'], ['steps', 'steps', 'stepsEnabled'],
+      ['context', 'ratioLabel', 'contextEnabled'], ['contextTokens', 'tokensLabel', 'contextEnabled'],
+    ]
+    const levels = [ ['Watch', 'watch'], ['Soft', 'recommended'], ['Urgent', 'urgent'] ]
+
+    function HandoffSettings({ form, t }) {
+      const current = React.useSyncExternalStore(
+        React.useCallback(listener => form.subscribe(listener), [form]),
+        () => form.getSnapshot(),
+      )
+      const [draft, setDraft] = React.useState(null)
+      const [status, setStatus] = React.useState('')
+      if (current.status !== 'ready') {
+        return h('p', { role: 'status' }, t(current.status === 'loading' ? 'settingsLoading' : 'settingsUnavailable'))
+      }
+
+      // Fence the whole edit against the revision the user actually saw.
+      const base = draft?.base ?? current
+      const saved = { turnsEnabled: true, stepsEnabled: true, contextEnabled: true, ...base.value }
+      const changes = draft?.changes ?? {}
+      const values = { ...saved, ...changes }
+      // Keep hidden drafts for re-enabling before save, but show and retain the saved numbers while off.
+      const inactive = new Set()
+      for (const [key, , toggle] of metrics) {
+        if (!values[toggle]) for (const [level] of levels) inactive.add(key + level)
+      }
+      if (!values.contextEnabled) inactive.add('coldCacheBoost')
+      const entries = Object.entries(changes)
+      const edits = entries.filter(([key]) => !inactive.has(key))
+      const busy = status === 'saving'
+      const conflict = current.revision !== base.revision && !busy
+      function change(key, value) {
+        const next = { ...changes, [key]: value }
+        if (saved[key] === value) delete next[key]
+        setDraft(Object.keys(next).length ? { base, changes: next } : null)
+        setStatus('')
+      }
+      const wrongOrder = metrics.find(([key, , toggle]) => {
+        if (!values[toggle]) return false
+        const row = levels.map(([level]) => values[key + level])
+        return row.every(Number.isFinite) && (row[0] > row[1] || row[1] > row[2])
+      })
+      const error = conflict ? 'changedElsewhere' : !values.handoffDir.trim() ? 'badDir' : wrongOrder ? 'badOrder' : ''
+      const disabled = !current.writable || busy
+      async function save(event) {
+        event.preventDefault()
+        if (!edits.length || error || disabled) return
+        setStatus('saving')
+        const ops = edits.map(([key, value]) => ({ op: 'set', path: [key], value }))
+        try {
+          if (await form.mutate(ops, base.revision)) {
+            setDraft(null)
+            setStatus('saved')
+          } else setStatus('saveFailed')
+        } catch {
+          setStatus('saveFailed')
+        }
+      }
+
+      const number = (key, min, max, step = 1, label = t(key)) => h('input', {
+        name: key, type: 'number', min, max, step, 'aria-label': label,
+        disabled: inactive.has(key), required: !inactive.has(key), value: inactive.has(key) ? saved[key] : values[key],
+        onChange: e => change(key, e.target.value === '' ? '' : e.target.valueAsNumber),
+      })
+      const select = (key, options) => h('select', {
+        name: key, value: values[key], onChange: e => change(key, e.target.value),
+      }, options.map(([value, label]) => h('option', { key: value, value }, label)))
+      const row = (key, control, hint, stacked = false) => h('label', { className: stacked ? 'hs-row hs-stack' : 'hs-row' },
+        h('span', null, t(key), hint && h('small', null, t(hint))), control)
+      const toggle = (key, hint) => row(key, h('input', {
+        name: key, type: 'checkbox', role: 'switch', checked: values[key], 'aria-checked': values[key],
+        onChange: e => change(key, e.target.checked),
+      }), hint)
+      const section = (key, ...children) => h('section', null, h('h3', null, t(key)), h('div', { className: 'hs-card' }, ...children))
+      const draftMessage = edits.length < entries.length ? 'inactiveEdits' : 'unsaved'
+      const message = !current.writable ? 'readOnly' : error || status || (draft ? draftMessage : '')
+      return h('form', { className: 'dsh-handoff-settings', onSubmit: save },
+        h('style', null, SETTINGS_CSS),
+        h('fieldset', { disabled },
+          section('behavior',
+            toggle('autoHandoff', 'autoHint'), toggle('autoOpenNewSession', 'openHint'),
+            toggle('autoArchiveOldSession', 'archiveHint'), toggle('concludeTurn'),
+            row('language', select('language', [['zh', '中文'], ['en', 'English']])),
+            row('handoffDir', h('input', { type: 'text', name: 'handoffDir', value: values.handoffDir, required: true,
+              onChange: e => change('handoffDir', e.target.value) }), 'dirHint'),
+            row('template', h('textarea', { name: 'handoffPrompt', rows: 3, maxLength: 4000, value: values.handoffPrompt,
+              placeholder: t('promptHint'), onChange: e => change('handoffPrompt', e.target.value) }), 'templateHint', true)),
+          section('thresholds',
+            toggle('turnsEnabled'), toggle('stepsEnabled'), toggle('contextEnabled', 'contextHint'),
+            h('div', { className: 'hs-metrics' },
+              h('small', null, t('thresholdHint')),
+              h('table', { 'aria-label': t('thresholds') },
+                h('thead', null, h('tr', null, h('th', { scope: 'col' }, t('metric')),
+                  levels.map(([level, label]) => h('th', { key: level, scope: 'col' }, t(label))))),
+                h('tbody', null, metrics.map(([key, metric]) => h('tr', { key },
+                  h('th', { scope: 'row' }, t(metric)),
+                  levels.map(([level, label]) => h('td', { key: level }, number(key + level, 0,
+                    key === 'context' ? 1 : undefined, key === 'context' ? 'any' : 1, `${t(metric)} · ${t(label)}`)))))))),
+            row('coldCacheBoost', number('coldCacheBoost', 0, 4, 'any'), 'cacheHint')),
+          section('transcriptGroup',
+            toggle('transcript'),
+            row('transcriptMaxChars', number('transcriptMaxChars', 10000, 2000000), 'lengthHint'),
+            toggle('transcriptToolOutput', 'toolOutputHint'), toggle('transcriptReasoning')),
+          section('subagentGroup',
+            row('subagents', select('subagents', ['off', 'keep', 'interrupt'].map(key => [key, t(key)]))),
+            toggle('subagentTakeover'),
+            row('subagentMaxItems', number('subagentMaxItems', 0, 50), 'itemsHint'),
+            row('subagentChars', number('subagentChars', 200, 8000), 'excerptHint'))),
+        h('div', { className: 'hs-actions' },
+          h('small', { role: error || status === 'saveFailed' ? 'alert' : 'status' },
+            message === 'badOrder' ? t(message).replace('{metric}', t(wrongOrder[1])) : message && t(message)),
+          h('button', { type: 'button', disabled: busy || !draft, onClick: () => { setDraft(null); setStatus('') } }, t('discard')),
+          h('button', { type: 'submit', disabled: disabled || !edits.length || !!error }, t('saveChanges'))))
+    }
+
+    const SETTINGS_CSS = `
+      .dsh-handoff-settings {
+        --hs-line: var(--dsw-alias-border-l1);
+        --hs-text: var(--dsw-alias-label-primary);
+        --hs-surface: var(--dsw-alias-bg-base);
+        container-type: inline-size; color: var(--hs-text); font-size: 14px; line-height: 1.5;
+      }
+      .dsh-handoff-settings fieldset { border: 0; min-width: 0; padding: 0; margin: 0; }
+      .dsh-handoff-settings h3 { font-size: 15px; font-weight: 600; margin: 20px 0 10px; }
+      .dsh-handoff-settings .hs-card { border: 1px solid var(--hs-line); border-radius: 14px; padding: 0 18px; }
+      .dsh-handoff-settings .hs-card > * + * { border-top: 1px solid var(--hs-line); }
+      .dsh-handoff-settings .hs-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 14px 0; }
+      .dsh-handoff-settings .hs-stack { display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; }
+      .dsh-handoff-settings small { display: block; font-size: 12px; line-height: 1.55; color: var(--dsw-alias-label-secondary); }
+      .dsh-handoff-settings span small { margin-top: 3px; }
+      .dsh-handoff-settings :is(input,select,textarea,button) {
+        font: inherit; color: inherit; background: var(--hs-surface); box-sizing: border-box;
+        border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; min-width: 0; padding: 6px 10px; margin: 0;
+      }
+      .dsh-handoff-settings :focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 2px; }
+      .dsh-handoff-settings :is(select,button,input[type=checkbox]) { cursor: pointer; }
+      .dsh-handoff-settings :disabled:not(fieldset) { cursor: default; opacity: .55; }
+      .dsh-handoff-settings input[type=checkbox] {
+        appearance: none; padding: 3px; border: 0; flex: none; width: 36px; height: 22px;
+        border-radius: 20px; background: var(--dsw-alias-state-idle-primary);
+      }
+      .dsh-handoff-settings input[type=checkbox]::before {
+        content: ''; display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--hs-surface);
+      }
+      .dsh-handoff-settings input[type=checkbox]:checked { background: var(--dsw-alias-brand-primary); }
+      .dsh-handoff-settings input[type=checkbox]:checked::before { transform: translateX(14px); }
+      .dsh-handoff-settings input[type=number] { width: 120px; font-variant-numeric: tabular-nums; }
+      .dsh-handoff-settings input[type=text] { width: 46%; }
+      .dsh-handoff-settings textarea { width: 100%; resize: vertical; min-height: 76px; }
+      .dsh-handoff-settings .hs-metrics { padding: 15px 0; }
+      .dsh-handoff-settings table { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 8px; }
+      .dsh-handoff-settings :is(td,th) { padding: 4px 0 4px 10px; text-align: left; font-weight: 400; overflow-wrap: anywhere; }
+      .dsh-handoff-settings th:first-child { padding-left: 0; }
+      .dsh-handoff-settings thead { font-size: 12px; color: var(--dsw-alias-label-secondary); }
+      .dsh-handoff-settings td input[type=number] { width: 100%; }
+      .dsh-handoff-settings .hs-actions {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 14px 0; position: sticky;
+        bottom: 0; background: var(--hs-surface); border-top: 1px solid var(--hs-line); margin-top: 16px;
+      }
+      .dsh-handoff-settings .hs-actions small { flex: 1 1 110px; }
+      .dsh-handoff-settings [role=alert] { color: var(--dsw-alias-state-error-primary); }
+      .dsh-handoff-settings button { white-space: nowrap; font-size: 13px; padding: 7px 14px; }
+      .dsh-handoff-settings button:enabled:hover { background: var(--dsw-alias-bg-layer-2); }
+      .dsh-handoff-settings .hs-actions button[type=submit] { color: var(--hs-surface); background: var(--dsw-alias-brand-primary); }
+      @container (max-width: 520px) {
+        .dsh-handoff-settings .hs-card { padding: 0 12px; }
+        .dsh-handoff-settings .hs-row:not(:has(input[type=checkbox])) { flex-direction: column; align-items: stretch; gap: 6px; }
+        .dsh-handoff-settings .hs-row input:not([type=checkbox]) { width: 100%; }
+        .dsh-handoff-settings :is(td,th) { padding-left: 4px; font-size: 12px; }
+        .dsh-handoff-settings td input[type=number] { appearance: textfield; padding: 7px 3px; }
+        .dsh-handoff-settings td input::-webkit-inner-spin-button { appearance: none; }
+        .dsh-handoff-settings .hs-actions { justify-content: flex-end; }
+        .dsh-handoff-settings .hs-actions small:empty { display: none; }
+        .dsh-handoff-settings .hs-actions small { flex-basis: 100%; }
+      }
+    `
+
     // Level colors must stay readable on both themes. Do not use
     // --dsw-alias-brand-primary here: in the DSH palette it maps to
     // neutral-bluish-1000 (near black), so the "watch" dot rendered black.
     // --dsw-static-blue-500 is a raw palette color and is re-declared per theme.
     const LEVEL_COLOR = {
+      manual: 'var(--dsw-alias-label-secondary)',
       low: 'var(--dsw-alias-state-success-primary, #16a34a)',
       watch: 'var(--dsw-static-blue-500, #3b82f6)',
       recommended: 'var(--dsw-alias-state-warn-primary, #d97706)',
@@ -224,6 +517,7 @@ window.__ModuleLoader__.load({
     }
 
     function levelLabel(t, level) {
+      if (level === 'manual') return t('manual')
       if (level === 'urgent') return t('urgent')
       if (level === 'recommended') return t('recommended')
       if (level === 'watch') return t('watch')
@@ -231,6 +525,7 @@ window.__ModuleLoader__.load({
     }
 
     function levelDesc(t, level) {
+      if (level === 'manual') return t('manualDesc')
       if (level === 'urgent') return t('urgentDesc')
       if (level === 'recommended') return t('recommendedDesc')
       if (level === 'watch') return t('watchDesc')
@@ -238,6 +533,7 @@ window.__ModuleLoader__.load({
     }
 
     function MetricBar({ id, metric, view, t }) {
+      const enabled = metric.enabled !== false
       const info = metricValue(id, metric, view)
       const ratio = Math.max(0, Math.min(1, info.value / (info.urgent || 1)))
       const softRatio = Math.max(0, Math.min(1, info.soft / (info.urgent || 1)))
@@ -254,10 +550,10 @@ window.__ModuleLoader__.load({
             'span',
             { className: 'dsh-handoff-metric-value' },
             h('strong', null, info.display),
-            h('span', { className: 'dsh-handoff-metric-soft' }, ` / ${info.softDisplay}`),
+            h('span', { className: 'dsh-handoff-metric-soft' }, enabled ? ` / ${info.softDisplay}` : ` · ${t('thresholdOff')}`),
           ),
         ),
-        h(
+        enabled && h(
           'div',
           { className: 'dsh-handoff-track' },
           h('span', {
@@ -347,7 +643,10 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer)
       }, [sent, view?.handoffPending, view?.handoffSucceeded])
 
-      const level = view?.level ?? 'low'
+      const rows = Array.isArray(view?.metrics) ? view.metrics : []
+      const manual = rows.length > 0 && rows.every(metric => metric.enabled === false)
+      const contextOff = rows.some(metric => metric.id === 'context' && metric.enabled === false)
+      const level = manual ? 'manual' : view?.level ?? 'low'
       const ratio = Number(view?.ratio) || 0
       const turn = Number(view?.turn) || 0
       const step = Number(view?.step) || 0
@@ -498,7 +797,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'dsh-handoff-metrics' },
-              ...(Array.isArray(view.metrics) ? view.metrics : []).map((metric) =>
+              ...rows.map((metric) =>
                 h(MetricBar, { key: metric.id, id: metric.id, metric, view, t }),
               ),
             ),
@@ -630,7 +929,9 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'dsh-handoff-button dsh-handoff-button-primary',
-                  style: { background: accent },
+                  style: manual && !succeeded
+                    ? { background: 'var(--dsw-alias-brand-primary)', color: 'var(--dsw-alias-bg-base)' }
+                    : { background: accent },
                   onClick: canOpen ? openNewSession : requestHandoff,
                   disabled: canOpen ? false : inputActions === undefined || succeeded || pending,
                   title: inputActions === undefined ? t('unavailable') : undefined,
@@ -656,7 +957,7 @@ window.__ModuleLoader__.load({
             style: { color: accent },
             onClick: canOpen ? openNewSession : () => setOpen((value) => !value),
           },
-          (() => {
+          !contextOff && (() => {
             const ringRadius = 5
             const ringLength = 2 * Math.PI * ringRadius
             const ringRatio = Math.max(0, Math.min(1, Number(view?.ratio) || 0))
@@ -1028,6 +1329,15 @@ window.__ModuleLoader__.load({
             }
           }
         }, 'session-handoff ui strings')
+
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['configForms'], child => {
+            child.slots.inject('plugins.bundle.config', () => child.slots.register(
+              { name: 'plugins.bundle.config', key: 'dsh-handoff-session' },
+              () => h(HandoffSettings, { form: child.configForms.get('session-handoff'), t }),
+            ))
+          })
+        }
 
         try {
           ctx.slots.inject('conversation.composer.dock', () =>

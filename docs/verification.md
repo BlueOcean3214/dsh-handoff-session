@@ -2,6 +2,12 @@
 
 > 从 README 拆出的历史验证记录。
 
+## 0.10.2 · DSH 0.4.0-rc.1
+
+- 桌面版 `evaluatePluginCompatibility` 对旧清单报版本不兼容，对本地 0.10.2 清单通过，无需豁免。市场索引仍描述已发布的 npm 版本。
+- Host 与客户端语法检查、自测通过。覆盖同目录多工作区、目录变更后挂接、未分组会话复用、预设继承和 fork 子代理任务提取。
+- 在独立 Cordis 进程中加载安装版 DSH 的会话存储、命令、原生工具和投影服务，验证 `/handoff`、`session_handoff`、文档与转录写入、工具结果投影和卸载。工作区及会话控制器使用测试替身，未在桌面配置中创建会话或验证界面跳转。
+
 ## 历史验证
 - `node --check index.js` 通过，`node selftest.mjs` 输出 `selftest: ok`。
 - `node --check client.js` 通过，`node client-selftest.mjs` 输出 `client selftest: ok`（用假 React/模块加载器渲染折叠态、展开态、已交接态和无投影态）。

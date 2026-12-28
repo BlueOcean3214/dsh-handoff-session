@@ -7,6 +7,7 @@
  * logic test rather than a pixel test.
  */
 
+import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -254,6 +255,43 @@ if (!draft.includes('把 model 设为 "deepseek/deepseek-chat"')) {
   throw new Error(`handoff draft did not carry the chosen model: ${String(draft)}`)
 }
 
+// Disabled rows keep their counts, without a threshold comparison or a progress bar.
+const off = (...ids) => view.metrics.map(row => ids.includes(row.id) ? { ...row, enabled: false } : row)
+stateQueue.push(true)
+const mixed = render({ useProjection: () => ({ ...view, metrics: off('steps', 'context') }) })
+assert.equal(findRing(mixed), undefined)
+const mixedText = JSON.stringify(mixed)
+assert.equal(mixedText.match(/"className":"dsh-handoff-track"/g)?.length, 1)
+assert.equal(mixedText.match(/阈值已关闭/g)?.length, 2)
+assert.ok(findByText(mixed, ' / 20'))
+assert.ok(findByText(mixed, '520'))
+assert.ok(findByText(mixed, '62%'))
+assert.equal(findByText(mixed, ' / 500'), undefined)
+assert.equal(findByText(mixed, ' / 60%'), undefined)
+// Turn-only pressure says nothing about how much context is in use.
+for (const [turn, level, message] of [
+  [1, 'low', /均未达到留意阈值/],
+  [10, 'watch', /有指标达到留意阈值/],
+  [30, 'urgent', /完成当前动作后尽快交接/],
+]) {
+  stateQueue.push(true)
+  const metrics = off('steps', 'context').map(row => row.id === 'turns' ? { ...row, value: turn, level } : row)
+  const panel = render({ useProjection: () => ({ ...view, turn, level, ratio: 0.01, metrics }) })
+  assert.match(JSON.stringify(panel), message)
+}
+stateQueue.push(true)
+let submitted = false
+const manual = render({
+  useProjection: () => ({ ...view, level: 'low', metrics: off('turns', 'steps', 'context') }),
+  inputActions: { setDraft(value) { assert.match(value, /仅手动交接/) }, submit() { submitted = true } },
+})
+assert.ok(findByText(manual, '仅手动交接'))
+assert.match(JSON.stringify(manual), /所有压力阈值均已关闭/)
+assert.doesNotMatch(JSON.stringify(manual), /"className":"dsh-handoff-track"/)
+assert.equal(findPrimary(manual).props.disabled, false)
+findPrimary(manual).props.onClick()
+assert.equal(submitted, true)
+
 // The handoff instruction itself is customisable. A saved edit on this device
 // wins over the built-in wording and over the Host config.
 const PROMPT_KEY = 'dsh-handoff-session.handoffPrompt'
@@ -309,5 +347,113 @@ if (!JSON.stringify(succeeded).includes('dsh-handoff-root')) throw new Error('su
 // No projection yet.
 const waiting = render({ useProjection: () => undefined })
 if (!JSON.stringify(waiting).includes('dsh-handoff-bar-muted')) throw new Error('waiting render failed')
+
+// The bundle form edits only changed fields and keeps the original revision.
+{
+  const patch = readFileSync(join(here, 'cordis.patch.yml'), 'utf8')
+  const fields = [...patch.matchAll(/^        (\w+):/gm)].map(m => m[1])
+  assert.match(patch, /^        autoArchiveOldSession: true$/m)
+  let snapshot = { status: 'ready', revision: 7, writable: true,
+    value: { handoffDir: '.dsh/handoffs', autoHandoff: true, autoOpenNewSession: true, autoArchiveOldSession: true,
+      turnsWatch: 10, turnsSoft: 20, turnsUrgent: 30, stepsWatch: 250, stepsSoft: 500, stepsUrgent: 900,
+      contextWatch: 0.4, contextSoft: 0.6, contextUrgent: 0.85, coldCacheBoost: 0.5,
+      contextTokensWatch: 48000, contextTokensSoft: 100000, contextTokensUrgent: 160000 } }
+  let page
+  const writes = []
+  const form = { getSnapshot: () => snapshot, mutate: async (...args) => { writes.push(args); return true } }
+  moduleFace.apply({ ...ctx, inject(names, use) {
+    assert.deepEqual(names, ['configForms'])
+    use({
+      configForms: { get(id) { assert.equal(id, 'session-handoff'); return form } },
+      slots: {
+        inject(name, register) { assert.equal(name, 'plugins.bundle.config'); register() },
+        register(options, component) { assert.equal(options.key, loaded.id); page = component },
+      },
+    })
+  } })
+  React.useSyncExternalStore = (_, read) => read()
+  const state = []
+  let cursor
+  React.useState = initial => {
+    const i = cursor++
+    return [state[i] ?? initial, value => { state[i] = value }]
+  }
+  function editSettings() {
+    cursor = 0
+    const tree = page({ view: 'page' })
+    const controls = {}
+    function visit(node) {
+      if (Array.isArray(node)) return node.forEach(visit)
+      if (!node?.props) return
+      if (node.props.name) controls[node.props.name] = node.props
+      visit(node.props.children)
+    }
+    visit(tree)
+    return { controls, tree, submit: () => tree.props.onSubmit({ preventDefault() {} }) }
+  }
+  assert.deepEqual(Object.keys(editSettings().controls).sort(), fields.sort())
+  editSettings().controls.autoHandoff.onChange({ target: { checked: false } })
+  const ratio = value => editSettings().controls.contextSoft.onChange({ target: { value: String(value), valueAsNumber: value } })
+  ratio('')
+  assert.equal(editSettings().controls.contextSoft.required, true)
+  assert.doesNotMatch(JSON.stringify(editSettings().tree), /应满足/)
+  ratio(0.3)
+  assert.match(JSON.stringify(editSettings().tree), /上下文占比应满足/)
+  await editSettings().submit()
+  assert.equal(writes.length, 0)
+  ratio(0.7)
+  await editSettings().submit()
+  assert.deepEqual(writes, [[[{ op: 'set', path: ['autoHandoff'], value: false }, { op: 'set', path: ['contextSoft'], value: 0.7 }], 7]])
+  const archive = editSettings().controls.autoArchiveOldSession
+  assert.equal(archive.role, 'switch')
+  assert.equal(archive.checked, true)
+  archive.onChange({ target: { checked: false } })
+  assert.equal(editSettings().controls.autoArchiveOldSession.checked, false)
+  assert.equal(editSettings().controls.autoOpenNewSession.checked, true)
+  await editSettings().submit()
+  assert.deepEqual(writes[1], [[{ op: 'set', path: ['autoArchiveOldSession'], value: false }], 7])
+  ratio(0.8)
+  snapshot = { ...snapshot, revision: 8 }
+  await editSettings().submit()
+  assert.equal(writes.length, 2)
+
+  state.length = 0
+  const toggle = (key, checked) => editSettings().controls[key].onChange({ target: { checked } })
+  for (const key of ['turnsEnabled', 'stepsEnabled', 'contextEnabled']) {
+    const control = editSettings().controls[key]
+    assert.equal(control.role, 'switch')
+    assert.equal(control.checked, true) // Legacy config without flags.
+    toggle(key, false)
+    const { controls } = editSettings()
+    for (const [name, input] of Object.entries(controls)) {
+      if (input.type !== 'number') continue
+      const group = name === 'coldCacheBoost' || name.startsWith('context') ? 'context' : name.replace(/(Watch|Soft|Urgent)$/, '')
+      assert.equal(input.disabled, key === group + 'Enabled', name)
+      assert.equal(input.value, snapshot.value[name])
+    }
+    toggle(key, true)
+    await editSettings().submit()
+    assert.equal(writes.length, 2)
+  }
+  ratio(0.3)
+  editSettings().controls.coldCacheBoost.onChange({ target: { value: '' } })
+  toggle('contextEnabled', false)
+  assert.doesNotMatch(JSON.stringify(editSettings().tree), /应满足/)
+  assert.match(JSON.stringify(editSettings().tree), /要保存修改，请先重新启用/)
+  assert.equal(editSettings().controls.contextSoft.value, 0.6)
+  assert.equal(editSettings().controls.coldCacheBoost.value, 0.5)
+  toggle('contextEnabled', true)
+  assert.match(JSON.stringify(editSettings().tree), /上下文占比应满足/)
+  toggle('contextEnabled', false)
+  await editSettings().submit()
+  assert.deepEqual(writes[2], [[{ op: 'set', path: ['contextEnabled'], value: false }], 8])
+  snapshot = { ...snapshot, revision: 9, value: { ...snapshot.value, contextEnabled: false } }
+  assert.equal(editSettings().controls.contextTokensSoft.disabled, true)
+  toggle('contextEnabled', true)
+  assert.equal(editSettings().controls.contextTokensSoft.disabled, false)
+  assert.equal(editSettings().controls.contextSoft.value, 0.6)
+  await editSettings().submit()
+  assert.deepEqual(writes[3], [[{ op: 'set', path: ['contextEnabled'], value: true }], 9])
+}
 
 console.log('client selftest: ok')
