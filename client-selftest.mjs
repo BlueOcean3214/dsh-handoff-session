@@ -228,6 +228,7 @@ let draft
 stateQueue.push(true, false, 'ptc', 'deepseek/deepseek-chat')
 const expanded = render({ inputActions: { setDraft: (value) => { draft = value }, submit() {} } })
 const expandedText = JSON.stringify(expanded)
+assert.match(expandedText, /续接指令入队/)
 if (!expandedText.includes('dsh-handoff-pop')) throw new Error('expanded render missing popover')
 if (!expandedText.includes('dsh-handoff-metric')) throw new Error('expanded render missing metric rows')
 if (!expandedText.includes('dsh-handoff-actions')) throw new Error('expanded render missing actions')
@@ -392,6 +393,7 @@ if (!JSON.stringify(waiting).includes('dsh-handoff-bar-muted')) throw new Error(
     return { controls, tree, submit: () => tree.props.onSubmit({ preventDefault() {} }) }
   }
   assert.deepEqual(Object.keys(editSettings().controls).sort(), fields.sort())
+  assert.match(JSON.stringify(editSettings().tree), /各层未确认完成的任务也会列入索引/)
   editSettings().controls.autoHandoff.onChange({ target: { checked: false } })
   const ratio = value => editSettings().controls.contextSoft.onChange({ target: { value: String(value), valueAsNumber: value } })
   ratio('')

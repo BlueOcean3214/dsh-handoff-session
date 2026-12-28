@@ -21,6 +21,9 @@
   },
   "files": [
     "index.js",
+    "continuity.js",
+    "transcript.js",
+    "workers.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

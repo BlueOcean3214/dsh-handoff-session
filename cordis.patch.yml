@@ -49,12 +49,11 @@
         # Include tool results. The transcript always records tool call arguments.
         transcriptToolOutput: true
         # Snapshot the session's subagents at handoff time: off = ignore them,
-        # keep = document only, interrupt = also stop the ones still running.
+        # keep = document only, interrupt = also request interruption after saving the index.
         subagents: interrupt
-        # Append a self-contained resume prompt per unfinished subagent so the
-        # fresh Session can respawn it with its own `subagent` tool.
+        # Add resume instructions for unfinished direct children with details.
         subagentTakeover: true
-        # How many direct children are documented in detail (0..50).
+        # Direct-child detail limit (0..50), separate from the all-depth index.
         subagentMaxItems: 8
         # Per-field character cap for a subagent's task/progress excerpt.
         subagentChars: 900

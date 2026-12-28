@@ -88,7 +88,7 @@ const session = {
 }
 
 // Subagent fixtures: one still running, one finished, one that stopped
-// unfinished, and a grandchild that must not get its own handoff entry.
+// unfinished, and a grandchild that needs an index entry but no detail card.
 const subagentLogs = {
   'child-running': [
     { type: 'turn/start', data: { turn: 1 } },
@@ -455,6 +455,13 @@ const result = await tool.execute(
 )
 
 assert.equal(result.status, 'created')
+assert.equal(result.sourceChanged, false)
+assert.equal(result.receiptSaved, true)
+assert.match(result.message, /3 direct, 2 running across all depths.*3 to verify, 2 detailed resume prompts/)
+assert.ok(result.timings.queuedAt >= result.timings.startedAt)
+for (const field of ['documentMs', 'createMs', 'snapshotMs', 'admissionMs']) {
+  assert.ok(Number.isFinite(result.timings[field]) && result.timings[field] >= 0, field)
+}
 assert.equal(result.newSessionId, 'new-session-1')
 assert.ok(result.transcriptPath, 'transcript sidecar path returned')
 assert.equal(concluded, true)
@@ -508,7 +515,10 @@ assert.match(markdown, /Parser split is done; one edge case still fails\./)
 assert.match(markdown, /交接时仍在运行/)
 assert.match(markdown, /Run the benchmark suite\./)
 assert.doesNotMatch(markdown, /Inherited parent task|parent-only-tool|Sibling message|Agent lead sent|delivered automatically/)
-assert.doesNotMatch(markdown, /nested work that belongs to its parent/)
+for (const text of [markdown, continuationText]) {
+  assert.match(text, /grandchild.*child-running.*nested work that belongs to its parent/)
+  assert.match(text, /已请求打断[；;]复查：运行中/)
+}
 assert.equal(interrupted.length, 2, 'both running descendants were interrupted')
 assert.deepEqual(interrupted.map((entry) => entry.id).sort(), ['child-running', 'grandchild'])
 assert.equal(interrupted[0].authority.kind, 'ancestor')
@@ -914,7 +924,8 @@ delete ctx.sessionController.selectModel
   const limited = await tool.execute(complete, { agent: { session: brokenLog }, signal: new AbortController().signal })
   assert.equal(limited.transcriptPath, null)
   assert.equal(limited.subagents.omitted, 3)
-  assert.match(promptedRequest.content[0].text, /转录导出失败/)
+  assert.match(promptedRequest.content[0].text, /转录导出失败 \(readEvents\)/)
+  assert.match(promptedRequest.content[0].text, /grandchild.*nested work/)
   assert.match(promptedRequest.content[0].text, /未列出/)
   assert.doesNotMatch(promptedRequest.content[0].text, /全部完成|转录已关闭/)
   updateSettings(defaults)
@@ -992,6 +1003,32 @@ assert.match(subagentCommand.text, /subagent/)
   await setImmediate()
   assert.deepEqual(archives.splice(0), [[agent.session.id]])
 
+  // Neither activity during creation nor an input arriving after queue acceptance
+  // may be silently hidden by automatic archiving.
+  const lateEvents = []
+  agent.session.seq = 0
+  agent.session.readEvents = async (from = 0, to) => lateEvents.slice(from, to)
+  const addInput = () => {
+    lateEvents.push({ type: 'agent/inbox/spliced', data: { inserted: [{ role: 'user' }] } })
+    agent.session.seq = lateEvents.length
+  }
+  agent.status = 'running'
+  await handoff(true)
+  addInput()
+  agent.status = 'idle'
+  releaseIdle()
+  await setImmediate()
+  assert.deepEqual(archives, [])
+  ctx.sessionController.create = req => { addInput(); return create(req) }
+  const stale = await handoff(true)
+  ctx.sessionController.create = create
+  assert.equal(stale.sourceChanged, true)
+  assert.match(promptedRequest.content[0].text, /快照后原会话有变动/)
+  assert.match(await readFile(stale.handoffPath, 'utf8'), /快照后原会话有变动/)
+  assert.deepEqual(archives, [])
+  delete agent.session.seq
+  delete agent.session.readEvents
+
   releaseIdle = undefined
   agent.status = 'running'
   assert.equal((await handoff(true)).status, 'created')
@@ -1067,6 +1104,36 @@ assert.match(subagentCommand.text, /subagent/)
   assert.deepEqual(createdRequest, { cwd, agentPreset: 'standard' })
   assert.equal(ctx.workspaceRegistry.resolveBySession(ungrouped.newSessionId), undefined)
   assert.equal((await handoff()).newSessionId, ungrouped.newSessionId)
+}
+
+// A later assignment replaces the first completed one. An image is not progress text.
+{
+  subagentAvailable = true
+  updateSettings({ subagentMaxItems: 0, subagents: 'keep', transcript: false, autoArchiveOldSession: false })
+  subagentLogs['child-done'].push(
+    { type: 'turn/start', data: { turn: 2 } },
+    { type: 'user/message', data: { source: { kind: 'agent-message', senderSessionId: session.id }, content: [{ type: 'text', text: 'Second assignment' }] } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'image', attachment: { name: 'plot.png' } }] } } },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  )
+  const exec = { agent: { session }, signal: new AbortController().signal, concludeTurn() {} }
+  const args = { summary: 'Quoted example:\n## 转录\n\n`wrong.transcript.md`', nextPrompt: 'next' }
+  const fresh = await tool.execute({ ...args, forceNew: true }, exec)
+  assert.match(promptedRequest.content[0].text, /child-done.*Second assignment/)
+  assert.doesNotMatch(promptedRequest.content[0].text, /Write the CHANGELOG/)
+  const cached = await tool.execute(args, exec)
+  assert.equal(cached.status, 'reused')
+  assert.equal(cached.handoffPath, fresh.handoffPath)
+  assert.equal(cached.transcriptPath, null)
+  ctx.sessionProjections.getProjections = () => ({ values: {
+    goal: { goal: { objective: 'Offline inventory', phase: 'active' } },
+    agentTeam: { tasks: [{ id: 'old-handle', subject: 'Reconcile rows', status: 'pending', blockedBy: [] }] },
+  } })
+  const manual = await command.handler({ agent: { session: { ...session, id: 'manual-recovery' } },
+    rawInput: '', signal: new AbortController().signal })
+  assert.equal(manual.kind, 'success')
+  assert.match(promptedRequest.content[0].text, /信息不足[\s\S]*Offline inventory[\s\S]*Reconcile rows/)
+  assert.doesNotMatch(promptedRequest.content[0].text, /old-handle|直接推进|Please ship the handoff plugin/)
 }
 
 for (const dispose of cleanup.reverse()) dispose?.()
