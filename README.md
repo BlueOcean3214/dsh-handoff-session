@@ -62,7 +62,8 @@ npm install -g dsh-handoff-session
 | `showTurns` | true | profile 高级项：健康面板是否显示「轮数」指标条 |
 | `showSteps` | true | profile 高级项：健康面板是否显示「步数」指标条 |
 | `showContext` | true | profile 高级项：健康面板是否显示「上下文」指标条，同时控制输入框下方百分比是否显示 |
-| `handoffDir` | `.dsh/handoffs` | 交接文档目录（相对 cwd 或绝对路径） |
+| `handoffDir` | `.dsh/handoffs` | 交接文档目录（相对 cwd 或绝对路径）；路径中可使用 `{workspace}` 占位符，展开为当前工作区文件夹名，例如 `C:\AI\Handoff\{workspace}` |
+| `handoffFileNaming` | `timestamp` | 文件命名方式：`timestamp` 使用 `handoff-<时间>-<会话尾号>`；`title` 使用对话标题作为文件名（清理非法字符；空标题或通用接管标题回退到时间戳格式，重名时依次尝试时间戳格式和数字后缀） |
 | `language` | `zh` | 交接文档与提示语言（`zh` / `en`） |
 | `handoffPrompt` | 空 | 自定义「现在交接」提示词模板；留空用内置文案，占位符 `{level}` `{pct}` `{turn}` `{step}`。在面板「更多选项」编辑的提示词只保存在当前浏览器 |
 | `concludeTurn` | true | 交接成功后结束旧 turn |
@@ -79,8 +80,9 @@ npm install -g dsh-handoff-session
 
 ## 交接产物
 
-- `handoff-<时间>-<会话尾号>.md`：给人看也给人机交接读的文档；交接成功后追加新会话 id。
-- `handoff-<时间>-<会话尾号>.transcript.md`：完整转录 sidecar（可由 `transcript` 关闭）。
+- 默认（`handoffFileNaming: timestamp`）：`handoff-<时间>-<会话尾号>.md` 与 `handoff-<时间>-<会话尾号>.transcript.md`。
+- `handoffFileNaming: title`：`<对话标题>.md` 与 `<对话标题>.transcript.md`；标题中的非法字符替换为 `-`，保留名加 `对话-` 前缀，过长截断到 80 字符，重名时依次尝试时间戳格式和数字后缀。
+- `.md`：给人看也给人机交接读的文档；交接成功后追加新会话 id。`.transcript.md`：完整转录 sidecar（可由 `transcript` 关闭）。
 - 交接文档里的 `模型` / `Agent 预设` 行：显式选择写 `provider/model`，未传 model 时使用来源会话正在运行的模型并在结果中标注 `inherited`；继承失败只警告、不阻断交接。
 - 子智能体条目：id、类型（resumed/kept/interrupted 等）、状态、最后进度、最后工具、轮次/步数，以及交给新会话的接手提示词。
 

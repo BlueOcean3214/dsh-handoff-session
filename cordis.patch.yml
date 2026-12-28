@@ -35,7 +35,13 @@
         showSteps: true
         showContext: true
         # Where handoff documents are written, relative to the session cwd.
+        # An absolute path may use {workspace} to create one folder per
+        # workspace, e.g. C:\AI\Handoff\{workspace}.
         handoffDir: .dsh/handoffs
+        # timestamp: handoff-<time>-<session>.md. title: <conversation title>.md;
+        # blank/generic titles fall back to the timestamp form; conflicts try it
+        # next, then a numeric suffix.
+        handoffFileNaming: timestamp
         # Language for the generated document and the new-session prompt.
         language: zh
         # Wording of the "hand off now" request put into the composer. Empty =

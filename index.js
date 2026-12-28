@@ -16,8 +16,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { access, mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
+import { basename, isAbsolute, join } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
@@ -57,6 +57,9 @@ const DEFAULTS = Object.freeze({
   showSteps: true,
   showContext: true,
   handoffDir: '.dsh/handoffs',
+  // 'timestamp' keeps handoff-<time>-<session>.md; 'title' names the two files
+  // after the conversation title and falls back to the timestamp form.
+  handoffFileNaming: 'timestamp',
   language: 'zh',
   // Empty = use the localized built-in wording in the Client half. A non-empty
   // template is what the "hand off now" button puts into the composer; the
@@ -255,6 +258,7 @@ function normalizeConfig(raw) {
     showSteps: input.showSteps !== false,
     showContext: input.showContext !== false,
     handoffDir: typeof input.handoffDir === 'string' && input.handoffDir.trim() !== '' ? input.handoffDir.trim() : DEFAULTS.handoffDir,
+    handoffFileNaming: input.handoffFileNaming === 'title' ? 'title' : DEFAULTS.handoffFileNaming,
     language: String(input.language ?? DEFAULTS.language).toLowerCase().startsWith('en') ? 'en' : 'zh',
     handoffPrompt: typeof input.handoffPrompt === 'string' ? input.handoffPrompt.trim().slice(0, HANDOFF_PROMPT_MAX) : DEFAULTS.handoffPrompt,
     concludeTurn: input.concludeTurn !== false,
@@ -1122,6 +1126,87 @@ async function findExistingHandoff(directory, sessionId, labels) {
   return undefined
 }
 
+/** Drop a final path separator so the workspace folder name is stable. */
+export function trimTrailingSeparators(value) {
+  return String(value ?? '').replace(/[\\/]+$/, '')
+}
+
+/** Folder name for the current workspace, falling back to the cwd basename. */
+export function workspaceFolderName(ctx, cwd) {
+  let raw = ''
+  try {
+    const workspace = workspaceFor(ctx, cwd)
+    if (workspace !== undefined) {
+      if (typeof workspace.path === 'string' && workspace.path.trim() !== '') raw = workspace.path
+      if (typeof workspace.defaultEnvironmentId === 'string') {
+        const environments = serviceOf(ctx, 'workspaceRegistry')?.environments
+        const resolved = typeof environments?.mainDirectory === 'function'
+          ? environments.mainDirectory(workspace.defaultEnvironmentId)
+          : undefined
+        if (typeof resolved === 'string' && resolved.trim() !== '') raw = resolved
+      }
+    }
+  } catch {
+    // Fall back to the cwd basename when the registry shape is unavailable.
+  }
+  // Do not use workspaceRoot() here: it lowercases paths for comparison and
+  // would lose the original folder-name casing on disk.
+  const name = basename(trimTrailingSeparators(raw || String(cwd ?? '')))
+  return name !== '' ? name : 'workspace'
+}
+
+/**
+ * Expand `{workspace}` in handoffDir, then resolve an absolute path or a path
+ * relative to the session cwd. This keeps one folder per workspace under a
+ * shared handoff root.
+ */
+export function resolveHandoffDirectory(ctx, cwd, configured) {
+  const expanded = String(configured).replace(/\{workspace\}/gi, workspaceFolderName(ctx, cwd))
+  return isAbsolute(expanded) ? expanded : join(cwd, expanded)
+}
+
+/** Make a conversation title safe as a file stem on Windows and POSIX. */
+export function handoffTitleStem(sourceTitle) {
+  const title = typeof sourceTitle === 'string' ? sourceTitle.trim().replace(/\.md$/i, '') : ''
+  if (title === '' || GENERIC_HANDOFF_TITLE_RE.test(title)) return undefined
+  let stem = Array.from(title
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+|[.\s]+$/g, ''))
+    .slice(0, 80)
+    .join('')
+    .replace(/[.\s]+$/g, '')
+  if (stem === '') return undefined
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(stem)) stem = `对话-${stem}`
+  return stem
+}
+
+/**
+ * Pick a stem whose handoff and transcript files do not overwrite an existing
+ * pair. The title-shaped name wins; conflicts get the timestamp fallback, then
+ * a numeric suffix.
+ */
+export async function uniqueHandoffStem(directory, preferred, fallback) {
+  const taken = async (stem) => {
+    for (const name of [`${stem}.md`, `${stem}.transcript.md`]) {
+      try {
+        await access(join(directory, name))
+        return true
+      } catch {
+        // Missing file: this candidate name is free.
+      }
+    }
+    return false
+  }
+  if (!(await taken(preferred))) return preferred
+  if (fallback !== preferred && !(await taken(fallback))) return fallback
+  for (let n = 2; n < 10000; n += 1) {
+    const candidate = `${preferred}-${n}`
+    if (!(await taken(candidate))) return candidate
+  }
+  return `${fallback}-${Date.now()}`
+}
+
 /**
  * Decide whether the Session recorded by a previous handoff is still reusable.
  *
@@ -1501,7 +1586,7 @@ async function performHandoff(options) {
     existingTitles,
   })
 
-  const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
+  const directory = resolveHandoffDirectory(ctx, cwd, config.handoffDir)
   const previousHandoff = await findExistingHandoff(directory, session.id, labels)
   const recordedId = previousHandoff !== undefined && typeof previousHandoff.newSessionId === 'string' && previousHandoff.newSessionId !== ''
     ? previousHandoff.newSessionId
@@ -1534,13 +1619,16 @@ async function performHandoff(options) {
   await mkdir(directory, { recursive: true })
   const stamp = now.toISOString().replace(/[:.]/g, '-')
   const safeSession = session.id.slice(-8).replace(/[^a-zA-Z0-9_-]/g, '') || 'session'
+  const fallbackStem = `handoff-${stamp}-${safeSession}`
+  const titleStem = config.handoffFileNaming === 'title' ? handoffTitleStem(sourceTitle) : undefined
+  const stem = await uniqueHandoffStem(directory, titleStem ?? fallbackStem, fallbackStem)
 
   let transcriptPath
   if (config.transcript) {
     try {
       const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
       const transcript = buildTranscriptMarkdown({ session, cwd, now, config, events })
-      transcriptPath = join(directory, `handoff-${stamp}-${safeSession}.transcript.md`)
+      transcriptPath = join(directory, `${stem}.transcript.md`)
       await writeFile(transcriptPath, transcript, 'utf8')
     } catch (error) {
       transcriptPath = undefined
@@ -1553,7 +1641,7 @@ async function performHandoff(options) {
 
   const modelLabel = modelChoice !== undefined ? `${modelChoice.provider}/${modelChoice.model}` : undefined
   const markdown = buildHandoffMarkdown({ args: normalized, session, cwd, now, config, state, transcriptPath, preset: requestedPreset, model: modelLabel, subagents })
-  const handoffPath = join(directory, `handoff-${stamp}-${safeSession}.md`)
+  const handoffPath = join(directory, `${stem}.md`)
   await writeFile(handoffPath, markdown, 'utf8')
 
   let created
