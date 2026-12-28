@@ -88,6 +88,7 @@ window.__ModuleLoader__.load({
         promptSave: '保存',
         promptReset: '恢复默认',
         moreOptions: '更多选项',
+        thresholdsTitle: '交接阈值',
         settingsSummary: '轮数、步数、上下文、token 与冷缓存健康交接阈值',
         settingsHint: '任一指标到阈值时，面板提示等级随之变化。保存后无需重载插件，下一次评估生效。',
         settingsGroupTurns: '轮数',
@@ -174,6 +175,7 @@ window.__ModuleLoader__.load({
         promptSave: 'Save',
         promptReset: 'Reset',
         moreOptions: 'More options',
+        thresholdsTitle: 'Handoff thresholds',
         settingsSummary: 'Health thresholds for turns, steps, context, tokens and cold-cache boost',
         settingsHint: 'Higher levels update when an indicator crosses its threshold. Saving applies on the next evaluation without reloading the plugin.',
         settingsGroupTurns: 'Turns',
@@ -412,6 +414,9 @@ window.__ModuleLoader__.load({
 
     function HandoffSettings(props) {
       const { view, form, t } = props
+      const idPrefix = typeof props.idPrefix === 'string' && props.idPrefix !== ''
+        ? props.idPrefix
+        : 'dsh-handoff-config'
       const [drafts, setDrafts] = React.useState({})
       const [notice, setNotice] = React.useState(null)
       const [busy, setBusy] = React.useState('')
@@ -496,7 +501,7 @@ window.__ModuleLoader__.load({
           'aria-busy': busy !== '' ? 'true' : undefined,
         },
         style,
-        h('p', { id: 'dsh-handoff-settings-hint', className: 'dsh-handoff-settings-hint' }, t('settingsHint')),
+        h('p', { id: `${idPrefix}-hint`, className: 'dsh-handoff-settings-hint' }, t('settingsHint')),
         ...SETTINGS_GROUPS.map((group) => {
           const isCold = group.id === 'cold'
           return h(
@@ -507,7 +512,7 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'dsh-handoff-settings-grid' },
               ...group.fields.map((field) => {
-                const inputId = `dsh-handoff-config-${field.key}`
+                const inputId = `${idPrefix}-${field.key}`
                 const display = Object.prototype.hasOwnProperty.call(drafts, field.key)
                   ? drafts[field.key]
                   : settingsDisplayValue(group, field, state.value[field.key])
@@ -590,6 +595,65 @@ window.__ModuleLoader__.load({
           ),
         ),
       )
+    }
+
+    const UNAVAILABLE_CONFIG = Object.freeze({
+      status: 'unavailable',
+      value: undefined,
+      revision: undefined,
+      writable: false,
+    })
+
+    // The composer panel and the plugin settings page edit the same Host
+    // config entry. The plugin manager passes a form wrapper; here we obtain
+    // the shared ConfigFormController from Client's optional `configForms`
+    // service and subscribe to it so both views see the same values.
+    function PanelSettings(props) {
+      const { getConfigForms, t } = props
+      const controller = React.useMemo(() => {
+        try {
+          const service = typeof getConfigForms === 'function' ? getConfigForms() : undefined
+          if (service === null || service === undefined || typeof service.get !== 'function') return null
+          const found = service.get(SETTINGS_SLOT_KEY)
+          return found !== null && typeof found === 'object' ? found : null
+        } catch {
+          return null
+        }
+      }, [getConfigForms])
+
+      const subscribe = React.useCallback(
+        (listener) => {
+          if (controller !== null && typeof controller.subscribe === 'function') {
+            const stop = controller.subscribe(listener)
+            return typeof stop === 'function' ? stop : () => {}
+          }
+          return () => {}
+        },
+        [controller],
+      )
+      const getSnapshot = React.useCallback(() => {
+        if (controller === null || typeof controller.getSnapshot !== 'function') return UNAVAILABLE_CONFIG
+        try {
+          const snapshot = controller.getSnapshot()
+          return snapshot !== null && typeof snapshot === 'object' ? snapshot : UNAVAILABLE_CONFIG
+        } catch {
+          return UNAVAILABLE_CONFIG
+        }
+      }, [controller])
+      const state = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+      const form =
+        controller !== null && typeof controller.mutate === 'function'
+          ? {
+              state,
+              mutate: (ops, revision) => controller.mutate(ops, revision),
+            }
+          : { state, mutate: undefined }
+      return h(HandoffSettings, {
+        view: 'page',
+        form,
+        t,
+        idPrefix: 'dsh-handoff-panel-config',
+      })
     }
 
     function levelOf(value, watch, soft, urgent) {
@@ -734,7 +798,7 @@ window.__ModuleLoader__.load({
     }
 
     function HandoffStrip(props) {
-      const { useProjection, inputActions, sessionId, t, getUiWorkspace, getSessions } = props
+      const { useProjection, inputActions, sessionId, t, getUiWorkspace, getSessions, getConfigForms } = props
       const view = useProjection(PROJECTION_KEY)
       const [open, setOpen] = React.useState(false)
       const [sent, setSent] = React.useState(false)
@@ -997,6 +1061,16 @@ window.__ModuleLoader__.load({
               'details',
               { className: 'dsh-handoff-more' },
               h('summary', { className: 'dsh-handoff-more-summary' }, t('moreOptions')),
+              h(
+                'details',
+                { className: 'dsh-handoff-config' },
+                h(
+                  'summary',
+                  { className: 'dsh-handoff-more-summary dsh-handoff-config-summary' },
+                  t('thresholdsTitle'),
+                ),
+                h(PanelSettings, { getConfigForms, t }),
+              ),
               presets.length > 0 &&
               h(
                 'div',
@@ -1354,6 +1428,20 @@ window.__ModuleLoader__.load({
       }
       .dsh-handoff-more[open] > .dsh-handoff-more-summary { margin-bottom: 10px; }
       .dsh-handoff-more .dsh-handoff-prompt:last-child { margin-bottom: 0; }
+      .dsh-handoff-config {
+        margin-bottom: 12px;
+        padding-top: 8px;
+        border-top: 1px dashed var(--dsw-alias-border-l1, rgba(0,0,0,.1));
+      }
+      .dsh-handoff-config[open] > .dsh-handoff-config-summary { margin-bottom: 10px; }
+      .dsh-handoff-config[open] > .dsh-handoff-config-summary::after { content: '−'; }
+      .dsh-handoff-pop .dsh-handoff-settings { max-width: none; }
+      .dsh-handoff-pop .dsh-handoff-settings-grid {
+        grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
+        gap: 6px;
+      }
+      .dsh-handoff-pop .dsh-handoff-settings-group { margin-bottom: 10px; }
+      .dsh-handoff-pop .dsh-handoff-settings-legend { font-size: 11px; }
       .dsh-handoff-mode {
         display: flex;
         align-items: center;
@@ -1648,6 +1736,7 @@ window.__ModuleLoader__.load({
           }
           return DICT.zh[key] ?? key
         }
+        const getConfigForms = () => serviceOf(ctx, 'configForms')
 
         ctx.effect(() => {
           const disposers = []
@@ -1680,6 +1769,7 @@ window.__ModuleLoader__.load({
                   t,
                   getUiWorkspace: () => serviceOf(ctx, 'uiWorkspace'),
                   getSessions: () => serviceOf(ctx, 'sessions'),
+                  getConfigForms,
                 }),
             ),
           )

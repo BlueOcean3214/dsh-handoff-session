@@ -66,6 +66,16 @@ const React = {
   useCallback(fn) {
     return fn
   },
+  useMemo(fn) {
+    return fn()
+  },
+  useSyncExternalStore(subscribe, getSnapshot) {
+    if (typeof subscribe === 'function') {
+      const unsubscribe = subscribe(() => {})
+      if (typeof unsubscribe === 'function') unsubscribe()
+    }
+    return getSnapshot()
+  },
 }
 
 globalThis.document = documentStub
@@ -402,6 +412,20 @@ if (summary?.type !== 'summary' || summary.props.children !== '更多选项') th
 if (countClass(morePanel, 'dsh-handoff-mode-select') !== 2) throw new Error('mode and model pickers must be inside More options')
 if (countClass(morePanel, 'dsh-handoff-prompt') !== 1) throw new Error('prompt editor must be inside More options')
 if (countClass(morePanel, 'dsh-handoff-actions') !== 0) throw new Error('handoff actions must stay outside More options')
+const configPanels = findAllByClass(morePanel, 'dsh-handoff-config')
+if (configPanels.length !== 1 || configPanels[0].type !== 'details') {
+  throw new Error('More options must contain one nested details for handoff thresholds')
+}
+const configSummary = findAllByClass(configPanels[0], 'dsh-handoff-config-summary')[0]
+if (configSummary?.type !== 'summary' || configSummary.props.children !== '交接阈值') {
+  throw new Error('thresholds details must use a native summary labeled 交接阈值')
+}
+if (countClass(configPanels[0], 'dsh-handoff-settings') !== 1) {
+  throw new Error('threshold form must live inside the panel thresholds details')
+}
+if (!JSON.stringify(configPanels[0]).includes('当前无法读取插件配置。')) {
+  throw new Error('panel thresholds form must explain when configForms is unavailable')
+}
 if (findPrimary(simplified) === undefined) throw new Error('primary handoff action must stay directly visible')
 if (countClass(simplified, 'dsh-handoff-metrics') !== 1) throw new Error('health metrics must stay directly visible')
 for (const removed of ['dsh-handoff-display', 'dsh-handoff-switch', 'dsh-handoff-segment', 'dsh-handoff-display-reset', 'dsh-handoff-flow', 'dsh-handoff-note']) {
@@ -432,7 +456,7 @@ if (String(hiddenBar.props.title).includes('轮数') || String(hiddenBar.props['
 // A tiny context ratio can drive an amber handoff status through the absolute
 // Token threshold. Keep the ratio bar green and explain the driver in its own
 // row; each value is coloured by its own level.
-for (const key of ['token', 'effectiveContext', 'tokenThresholds']) {
+for (const key of ['token', 'effectiveContext', 'tokenThresholds', 'thresholdsTitle']) {
   if (typeof zhDict?.[key] !== 'string' || zhDict[key] === '') throw new Error('missing Chinese health copy: ' + key)
   if (typeof enDict?.[key] !== 'string' || enDict[key] === '') throw new Error('missing English health copy: ' + key)
 }
@@ -444,13 +468,13 @@ const tokenDrivenView = {
   step: 50,
   ratio: 0.1,
   effectiveRatio: 0.1,
-  tokenCount: 102000,
+  tokenCount: 1120000,
   tokenLevel: 'recommended',
   ratioLevel: 'low',
   level: 'recommended',
-  contextTokensWatch: 48000,
-  contextTokensSoft: 100000,
-  contextTokensUrgent: 160000,
+  contextTokensWatch: 480000,
+  contextTokensSoft: 1000000,
+  contextTokensUrgent: 1600000,
   metrics: [
     { id: 'turns', value: 2, watch: 10, soft: 20, urgent: 30, level: 'low' },
     { id: 'steps', value: 50, watch: 250, soft: 500, urgent: 900, level: 'low' },
@@ -466,16 +490,16 @@ const tokenRows = findAllByClass(tokenDriven, 'dsh-handoff-metric-token')
 if (tokenRows.length !== 1) throw new Error('Token pressure must render its own detail row')
 const tokenRow = tokenRows[0]
 const tokenRowValue = tokenRow.props.children[1]
-if (tokenRowValue.props.children !== '102k / 100k') throw new Error('Token row must show current / recommended threshold: ' + String(tokenRowValue.props.children))
+if (tokenRowValue.props.children !== '1.1M / 1M') throw new Error('Token row must show current / recommended threshold: ' + String(tokenRowValue.props.children))
 if (tokenRowValue.props.style.color !== AMBER) throw new Error('Token row must be amber when it alone recommends handoff')
-if (tokenRow.props.title !== 'Token 阈值：留意 48k · 建议 100k · 尽快 160k') throw new Error('Token row tooltip must explain all three thresholds: ' + String(tokenRow.props.title))
+if (tokenRow.props.title !== 'Token 阈值：留意 480k · 建议 1M · 尽快 1.6M') throw new Error('Token row tooltip must explain all three thresholds: ' + String(tokenRow.props.title))
 const contextBar = findAllByClass(tokenDriven, 'dsh-handoff-metric')[2]
 const contextHead = findAllByClass(contextBar, 'dsh-handoff-metric-head')[0]
 if (contextHead.props.children[1].props.children[0].props.children !== '10%') throw new Error('context row must keep showing the raw ratio')
 if (contextHead.props.children[1].props.children[1].props.children !== ' / 60%') throw new Error('context row must keep showing the percentage threshold')
 const tokenDrivenBar = findBar(tokenDriven)
-if (!String(tokenDrivenBar.props.title).includes('上下文 10%') || !String(tokenDrivenBar.props.title).includes('Token 102k')) throw new Error('dock tooltip must state both ratio and Token pressure: ' + String(tokenDrivenBar.props.title))
-if (!String(tokenDrivenBar.props['aria-label']).includes('Token 102k')) throw new Error('dock aria-label must include Token pressure')
+if (!String(tokenDrivenBar.props.title).includes('上下文 10%') || !String(tokenDrivenBar.props.title).includes('Token 1.1M')) throw new Error('dock tooltip must state both ratio and Token pressure: ' + String(tokenDrivenBar.props.title))
+if (!String(tokenDrivenBar.props['aria-label']).includes('Token 1.1M')) throw new Error('dock aria-label must include Token pressure')
 if (countClass(tokenDriven, 'dsh-handoff-pct') !== 1) throw new Error('recommended status must still show the dock percentage in auto mode')
 
 // A cold cache raises the effective ratio. The raw ratio bar stays green while
@@ -486,7 +510,7 @@ const coldBoosted = render({ useProjection: () => ({
   ratio: 0.1,
   effectiveRatio: 0.62,
   ratioLevel: 'recommended',
-  tokenCount: 20000,
+  tokenCount: 200000,
   tokenLevel: 'low',
   metrics: tokenDrivenView.metrics.map((metric) => metric.id === 'context' ? { ...metric, level: 'recommended' } : metric),
 }) })
@@ -495,9 +519,9 @@ const effectiveRows = findAllByClass(coldBoosted, 'dsh-handoff-metric-effective'
 if (effectiveRows.length !== 1) throw new Error('cold-cache boost must render an effective-context row')
 if (effectiveRows[0].props.children[1].props.children !== '62%' || effectiveRows[0].props.children[1].props.style.color !== AMBER) throw new Error('effective context row must show 62% in amber')
 const lowTokenRow = findAllByClass(coldBoosted, 'dsh-handoff-metric-token')[0]
-if (lowTokenRow.props.children[1].props.children !== '20k / 100k' || lowTokenRow.props.children[1].props.style.color !== GREEN) throw new Error('healthy Token row must stay green while below its watch threshold')
+if (lowTokenRow.props.children[1].props.children !== '200k / 1M' || lowTokenRow.props.children[1].props.style.color !== GREEN) throw new Error('healthy Token row must stay green while below its watch threshold')
 const coldBar = findBar(coldBoosted)
-if (!String(coldBar.props.title).includes('上下文 10%') || !String(coldBar.props.title).includes('有效上下文 62%') || String(coldBar.props.title).includes('Token 20k')) throw new Error('dock tooltip must explain the cold-cache boost and omit non-pressuring Token counts: ' + String(coldBar.props.title))
+if (!String(coldBar.props.title).includes('上下文 10%') || !String(coldBar.props.title).includes('有效上下文 62%') || String(coldBar.props.title).includes('Token 200k')) throw new Error('dock tooltip must explain the cold-cache boost and omit non-pressuring Token counts: ' + String(coldBar.props.title))
 
 // Hiding context removes the ratio bar, both context details, and their dock
 // tooltip fragments together.
@@ -515,7 +539,7 @@ const SETTINGS_DEFAULTS = {
   turnsWatch: 10, turnsSoft: 20, turnsUrgent: 30,
   stepsWatch: 250, stepsSoft: 500, stepsUrgent: 900,
   contextWatch: 0.4, contextSoft: 0.6, contextUrgent: 0.85,
-  contextTokensWatch: 48000, contextTokensSoft: 100000, contextTokensUrgent: 160000,
+  contextTokensWatch: 480000, contextTokensSoft: 1000000, contextTokensUrgent: 1600000,
   coldCacheBoost: 0.5,
 }
 const SETTINGS_KEYS = Object.keys(SETTINGS_DEFAULTS)
@@ -616,7 +640,7 @@ let settingsTree = settingsClient.render()
 const settingsInputs = findAllByClass(settingsTree, 'dsh-handoff-settings-input')
 if (settingsInputs.length !== 13) throw new Error(`settings form must cover all 13 threshold fields, got ${settingsInputs.length}`)
 if (countClass(settingsTree, 'dsh-handoff-settings-group') !== 5) throw new Error('settings form must group thresholds by indicator')
-for (const [key, expected] of Object.entries({ turnsSoft: '20', stepsSoft: '500', contextSoft: '60', contextTokensSoft: '100000', coldCacheBoost: '0.5' })) {
+for (const [key, expected] of Object.entries({ turnsSoft: '20', stepsSoft: '500', contextSoft: '60', contextTokensSoft: '1000000', coldCacheBoost: '0.5' })) {
   const input = settingsById(settingsTree, 'dsh-handoff-config-' + key)
   if (input?.props.value !== expected) throw new Error(`settings default for ${key} was ${String(input?.props.value)}, expected ${expected}`)
 }
@@ -640,7 +664,7 @@ const settingsCss = String(settingsStyleNode?.props?.children ?? '')
 for (const needle of ['auto-fit', 'flex-wrap: wrap', 'overflow-wrap: anywhere', 'dsh-handoff-settings-input:focus-visible']) {
   if (!settingsCss.includes(needle)) throw new Error('settings CSS missing responsive/accessibility rule: ' + needle)
 }
-if (countClass(simplified, 'dsh-handoff-settings') !== 0) throw new Error('threshold settings must not be added back to the health panel')
+if (countClass(simplified, 'dsh-handoff-settings') !== 1) throw new Error('health panel must expose exactly one threshold settings form')
 
 // Save converts percent back to ratio and only sends changed fields with the
 // snapshot's revision as the stale-write fence.
@@ -758,6 +782,110 @@ resetRejectedTree = resetRejectedClient.render()
 if (!settingsText(resetRejectedTree).includes(zhDict.settingsResetRejected)) throw new Error('refused reset must be reported')
 if (settingsById(resetRejectedTree, 'dsh-handoff-config-turnsSoft').props.value !== '55') throw new Error('refused reset must keep the draft')
 if (findAllByClass(resetRejectedTree, 'dsh-handoff-settings-reset')[0].props.disabled !== false) throw new Error('refused reset must leave reset available')
+
+// ---- Threshold editing inside the composer panel ----------------------------
+// The panel obtains the shared ConfigFormController from Client's optional
+// `configForms` service, subscribes to it, and reuses the same validated form.
+{
+  let panelSnapshot = {
+    status: 'ready',
+    value: { ...SETTINGS_DEFAULTS },
+    base: { ...SETTINGS_DEFAULTS },
+    user: {},
+    revision: 11,
+    writable: true,
+  }
+  const panelCalls = []
+  const panelListeners = new Set()
+  let panelSubscribes = 0
+  let panelGets = 0
+  const controller = {
+    getSnapshot() { return panelSnapshot },
+    subscribe(listener) {
+      panelSubscribes += 1
+      panelListeners.add(listener)
+      return () => panelListeners.delete(listener)
+    },
+    async mutate(ops, revision) {
+      panelCalls.push({ ops, revision })
+      const value = { ...panelSnapshot.value }
+      for (const op of ops) {
+        if (op.op === 'set') value[op.path[0]] = op.value
+        else if (op.op === 'unset') value[op.path[0]] = SETTINGS_DEFAULTS[op.path[0]]
+      }
+      panelSnapshot = { ...panelSnapshot, value, revision: panelSnapshot.revision + 1 }
+      for (const listener of panelListeners) listener()
+      return true
+    },
+  }
+  const configForms = {
+    get(key) {
+      panelGets += 1
+      if (key !== 'dsh-handoff-session#session-handoff') throw new Error('unexpected config form key: ' + String(key))
+      return controller
+    },
+  }
+  const previousGet = ctx.get
+  ctx.get = (name) => (name === 'configForms' ? configForms : (typeof previousGet === 'function' ? previousGet(name) : undefined))
+  try {
+    const bucket = { index: 0, values: { 0: true } }
+    const renderPanel = () => {
+      statefulBucket = bucket
+      bucket.index = 0
+      try {
+        return render({})
+      } finally {
+        statefulBucket = null
+      }
+    }
+
+    let tree = renderPanel()
+    if (countClass(tree, 'dsh-handoff-pop') !== 1) throw new Error('panel threshold test must render the open popover')
+    if (panelGets < 1) throw new Error('panel must request the shared config form controller')
+    if (panelSubscribes < 1) throw new Error('panel must subscribe to config form updates')
+    const panelInputs = findAllByClass(tree, 'dsh-handoff-settings-input')
+    if (panelInputs.length !== 13) throw new Error(`panel thresholds form must cover all 13 fields, got ${panelInputs.length}`)
+    for (const input of panelInputs) {
+      if (!String(input.props.id).startsWith('dsh-handoff-panel-config-')) throw new Error('panel input id missing panel prefix: ' + String(input.props.id))
+    }
+    const softField = settingsById(tree, 'dsh-handoff-panel-config-contextTokensSoft')
+    if (softField?.props.value !== '1000000') throw new Error('panel must seed token thresholds from the shared config, got ' + String(softField?.props.value))
+    if (settingsById(tree, 'dsh-handoff-config-contextTokensSoft') !== undefined) throw new Error('panel inputs must not reuse the plugin page DOM ids')
+    if (settingsById(tree, 'dsh-handoff-panel-config-contextSoft')?.props.value !== '60') throw new Error('panel must show context ratios as percentages')
+
+    softField.props.onChange({ target: { value: '900000' } })
+    tree = renderPanel()
+    let saveButton = findAllByClass(tree, 'dsh-handoff-settings-save')[0]
+    if (saveButton.props.disabled !== false) throw new Error('panel save must enable after a valid edit')
+    await saveButton.props.onClick()
+    tree = renderPanel()
+    const expectedOps = [{ op: 'set', path: ['contextTokensSoft'], value: 900000 }]
+    if (panelCalls.length !== 1) throw new Error('panel save must call mutate exactly once')
+    if (JSON.stringify(panelCalls[0].ops) !== JSON.stringify(expectedOps)) throw new Error('unexpected panel save ops: ' + JSON.stringify(panelCalls[0].ops))
+    if (panelCalls[0].revision !== 11) throw new Error('panel save must pass the shared snapshot revision')
+    if (settingsById(tree, 'dsh-handoff-panel-config-contextTokensSoft')?.props.value !== '900000') throw new Error('panel must keep the saved value visible')
+    if (!settingsText(tree).includes(zhDict.settingsSaved)) throw new Error('panel save must confirm success')
+
+    // The same validation runs inside the panel: Watch must stay ≤ Recommended.
+    settingsById(tree, 'dsh-handoff-panel-config-contextTokensWatch').props.onChange({ target: { value: '1000000' } })
+    tree = renderPanel()
+    if (findAllByClass(tree, 'dsh-handoff-settings-save')[0].props.disabled !== true) throw new Error('invalid panel draft must disable save')
+    if (!settingsText(tree).includes('留意 ≤ 建议交接 ≤ 尽快交接')) throw new Error('panel must surface ordering validation')
+    if (panelCalls.length !== 1) throw new Error('invalid panel draft must not call mutate')
+
+    await findAllByClass(tree, 'dsh-handoff-settings-reset')[0].props.onClick()
+    tree = renderPanel()
+    if (panelCalls.length !== 2) throw new Error('panel reset must call mutate exactly once')
+    if (panelCalls[1].ops.length !== SETTINGS_KEYS.length) throw new Error('panel reset must unset all threshold fields')
+    if (panelCalls[1].revision !== 12) throw new Error('panel reset must pass the latest revision')
+    if (settingsById(tree, 'dsh-handoff-panel-config-contextTokensSoft')?.props.value !== '1000000') throw new Error('panel reset must restore the 1M default')
+    if (settingsById(tree, 'dsh-handoff-panel-config-contextTokensWatch')?.props.value !== '480000') throw new Error('panel reset must restore the 480k watch default')
+    if (!settingsText(tree).includes(zhDict.settingsResetDone)) throw new Error('panel reset must confirm success')
+  } finally {
+    if (previousGet === undefined) delete ctx.get
+    else ctx.get = previousGet
+  }
+}
 
 // A shell without the row-config slot still loads the composer dock.
 let fallbackDock

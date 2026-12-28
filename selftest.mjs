@@ -341,14 +341,14 @@ const tokenView = projection.wire.view({
   ...folded,
   turn: 1,
   step: 3,
-  contextWindow: 1000000,
-  lastInputTokens: 120000,
+  contextWindow: 4000000,
+  lastInputTokens: 1200000,
   lastCacheHit: 1,
 })
 assert.equal(tokenView.tokenLevel, 'recommended')
 assert.equal(tokenView.ratioLevel, 'low')
 assert.equal(tokenView.level, 'recommended')
-assert.equal(tokenView.tokenCount, 120000)
+assert.equal(tokenView.tokenCount, 1200000)
 assert.equal(tokenView.percentDisplay, 'auto')
 assert.equal(tokenView.showTurns, true)
 assert.equal(tokenView.showSteps, true)
@@ -890,6 +890,9 @@ assert.match(subagentCommand.text, /subagent/)
   }
   assert.equal(defaults.turnsSoft.get(), 20)
   assert.equal(defaults.stepsSoft.get(), 500)
+  assert.equal(defaults.contextTokensWatch.get(), 480000)
+  assert.equal(defaults.contextTokensSoft.get(), 1000000)
+  assert.equal(defaults.contextTokensUrgent.get(), 1600000)
   assert.ok(Config.dict.turnsSoft.meta.description.includes('50'))
   const parsed = Config({ turnsSoft: 50, turnsUrgent: 60, stepsSoft: 1000, stepsUrgent: 1200, keepMe: 'yes' })
   assert.equal(parsed.turnsSoft.get(), 50)

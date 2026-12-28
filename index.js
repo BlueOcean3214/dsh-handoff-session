@@ -43,9 +43,9 @@ const DEFAULTS = Object.freeze({
   // off before attention degrades, while a small-window model keeps its ratio
   // thresholds. A cold prompt cache (last request's cache hit below 1) tightens
   // the effective context ratio, because re-reading a cold prefix is expensive.
-  contextTokensWatch: 48000,
-  contextTokensSoft: 100000,
-  contextTokensUrgent: 160000,
+  contextTokensWatch: 480000,
+  contextTokensSoft: 1000000,
+  contextTokensUrgent: 1600000,
   coldCacheBoost: 0.5,
   // Re-list the provider model catalog for the next-Session picker. 0 keeps
   // the one startup read but disables periodic polling.

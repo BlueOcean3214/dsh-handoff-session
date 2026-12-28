@@ -17,9 +17,9 @@
         contextUrgent: 0.85
         # Absolute token thresholds work alongside the ratio thresholds, so a
         # large-window model still hands off before quality degrades.
-        contextTokensWatch: 48000
-        contextTokensSoft: 100000
-        contextTokensUrgent: 160000
+        contextTokensWatch: 480000
+        contextTokensSoft: 1000000
+        contextTokensUrgent: 1600000
         # Raise the effective context ratio when the prompt cache is cold.
         coldCacheBoost: 0.5
         # Next-Session model catalog refresh interval in ms. 0 = startup read only.
