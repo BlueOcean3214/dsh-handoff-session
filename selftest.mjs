@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from './index.js'
+import { apply, Config } from './index.js'
 
 const temp = await mkdtemp(join(tmpdir(), 'session-handoff-test-'))
 const cleanup = []
@@ -26,6 +26,12 @@ const persistedSessions = new Set()
 let createdCount = 0
 let queryAvailable = true
 let persistenceAvailable = true
+const intervalDelays = []
+const originalSetInterval = globalThis.setInterval
+globalThis.setInterval = (fn, delay, ...args) => {
+  intervalDelays.push(delay)
+  return originalSetInterval(fn, delay, ...args)
+}
 // Preset ids the fixture profile no longer has; requesting one fails like a
 // real session.create does after a DSH upgrade or a preset rename.
 const stalePresets = new Set()
@@ -146,7 +152,25 @@ const ctx = {
     },
   },
   workspaceRegistry: {
-    list: () => workspaces.map((workspace) => ({ ...workspace, sessionIds: [...(workspaceMembers.get(workspace.id) ?? [])] })),
+    list: () => workspaces.map((workspace) => {
+      const view = {
+        id: workspace.id,
+        sessionIds: [...(workspaceMembers.get(workspace.id) ?? [])],
+        ...(typeof workspace.attachSession === 'function' ? { attachSession: workspace.attachSession } : {}),
+      }
+      if (typeof workspace.defaultEnvironmentId === 'string') view.defaultEnvironmentId = workspace.defaultEnvironmentId
+      if (typeof workspace.path === 'string') view.path = workspace.path
+      return view
+    }),
+    environments: {
+      mainDirectory(environmentId) {
+        const workspace = workspaces.find((item) => item.defaultEnvironmentId === environmentId)
+        if (workspace === undefined || typeof workspace.root !== 'string') {
+          throw new Error(`environment directory "${environmentId}" not found`)
+        }
+        return workspace.root
+      },
+    },
   },
   agents: { currentInitiator: () => undefined },
   // Host services the durability probe reaches through ctx.get: optional, so
@@ -250,6 +274,7 @@ const ctx = {
 
 await apply(ctx, {})
 assert.ok(projection, 'projection registered')
+assert.ok(intervalDelays.includes(300000), 'default model catalog refresh interval is 300000ms')
 assert.ok(tool, 'tool registered')
 assert.ok(command, 'handoff command registered')
 assert.equal(command.name, 'handoff')
@@ -305,7 +330,7 @@ assert.match(pressure, /level: recommended/)
 assert.match(pressure, /handoff: recommended/)
 assert.match(pressure, /cache_read="98%"/)
 
-const policy = policySection.text
+const policy = policySection.text()
 assert.match(policy, /session_handoff/)
 assert.match(policy, /recommended at turn 20/)
 
@@ -324,6 +349,10 @@ assert.equal(tokenView.tokenLevel, 'recommended')
 assert.equal(tokenView.ratioLevel, 'low')
 assert.equal(tokenView.level, 'recommended')
 assert.equal(tokenView.tokenCount, 120000)
+assert.equal(tokenView.percentDisplay, 'auto')
+assert.equal(tokenView.showTurns, true)
+assert.equal(tokenView.showSteps, true)
+assert.equal(tokenView.showContext, true)
 const coldView = projection.wire.view({
   ...folded,
   turn: 1,
@@ -554,7 +583,7 @@ const nestedCwd = await tool.execute(
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(nestedCwd.status, 'created')
-assert.match(nestedCwd.message, /subdirectory/)
+assert.match(nestedCwd.message, /refused to attach/)
 // The attach was refused, so no workspace lists the new Session. Handing over
 // again must not reuse that stranded Session: it is exactly the leftover that
 // strands the user in a conversation the UI cannot open.
@@ -578,6 +607,49 @@ const listedRetry = await tool.execute(
 )
 assert.equal(listedRetry.status, 'reused', 'a listed Session is reusable')
 assert.equal(listedRetry.newSessionId, strandedRetry.newSessionId)
+workspaces.pop()
+
+// DSH 0.4 workspaces no longer expose `path`; the directory comes from the
+// default environment. A Session started in a subdirectory is now attachable,
+// so the successor must be grouped with its workspace.
+workspaces.push({
+  id: 'ws-v4-sub',
+  defaultEnvironmentId: 'env-v4-sub',
+  root: join(temp, '..'),
+  async attachSession(sessionId) {
+    const members = workspaceMembers.get('ws-v4-sub') ?? []
+    if (!members.includes(sessionId)) members.push(sessionId)
+    workspaceMembers.set('ws-v4-sub', members)
+  },
+})
+const v4Nested = await tool.execute(
+  { summary: 'v4 nested cwd', nextPrompt: 'v4 nested cwd', forceNew: true },
+  { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(v4Nested.status, 'created')
+assert.equal(createdRequest.workspaceId, undefined)
+assert.equal(createdRequest.cwd, temp)
+assert.ok(workspaceMembers.get('ws-v4-sub')?.includes(v4Nested.newSessionId), 'DSH 0.4 attach groups the successor')
+assert.doesNotMatch(v4Nested.message, /Workspace:/)
+const v4Reuse = await tool.execute(
+  { summary: 'v4 reuse', nextPrompt: 'v4 reuse' },
+  { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(v4Reuse.status, 'reused')
+assert.equal(v4Reuse.newSessionId, v4Nested.newSessionId)
+workspaces.pop()
+
+// When the Session runs in the workspace's main directory, create directly by
+// workspaceId (no cwd/attach step) using the environment-resolved directory.
+workspaces.push({ id: 'ws-v4-exact', defaultEnvironmentId: 'env-v4-exact', root: temp })
+const v4Exact = await tool.execute(
+  { summary: 'v4 exact cwd', nextPrompt: 'v4 exact cwd', forceNew: true },
+  { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(v4Exact.status, 'created')
+assert.equal(createdRequest.workspaceId, 'ws-v4-exact')
+assert.equal(createdRequest.cwd, undefined)
+assert.ok(workspaceMembers.get('ws-v4-exact')?.includes(v4Exact.newSessionId))
 workspaces.pop()
 
 // Compatibility: a DSH build that exposes only the hard requirements (tools +
@@ -749,6 +821,126 @@ const subagentCommand = await command.handler({
 })
 assert.equal(subagentCommand.kind, 'error')
 assert.match(subagentCommand.text, /subagent/)
+
+// Display switches are exposed through the projection, and modelRefreshMs: 0
+// keeps the startup read while opting out of periodic catalog polling.
+{
+  const customDelays = []
+  const previousSetInterval = globalThis.setInterval
+  globalThis.setInterval = (fn, delay, ...args) => {
+    customDelays.push(delay)
+    return previousSetInterval(fn, delay, ...args)
+  }
+  let customProjection
+  const customDisposers = []
+  const custom = {
+    effect(setup) {
+      const dispose = setup()
+      customDisposers.push(dispose)
+      return dispose
+    },
+    logger: { warn() {} },
+    sessionProjections: {
+      register(definition) {
+        customProjection = definition
+        return Promise.resolve({ async dispose() {} })
+      },
+    },
+    systemPrompt: {
+      section() { return () => {} },
+      context() { return () => {} },
+    },
+    tools: { register() { return () => {} } },
+    llm: {
+      listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+      async listModels() { return [{ id: 'deepseek-chat', name: 'DeepSeek Chat' }] },
+    },
+  }
+  try {
+    await apply(custom, {
+      modelRefreshMs: 0,
+      percentDisplay: 'never',
+      showTurns: false,
+      showSteps: false,
+      showContext: false,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(customDelays.length, 0, 'modelRefreshMs 0 must not install a model polling interval')
+    const customView = customProjection.wire.view(state)
+    assert.equal(customView.percentDisplay, 'never')
+    assert.equal(customView.showTurns, false)
+    assert.equal(customView.showSteps, false)
+    assert.equal(customView.showContext, false)
+    assert.ok(Array.isArray(customView.models))
+    assert.ok(customView.models.some((row) => row.id === 'deepseek/deepseek-chat'))
+  } finally {
+    globalThis.setInterval = previousSetInterval
+    for (const dispose of customDisposers.reverse()) dispose?.()
+  }
+}
+
+// Thresholds are editable in the DSH plugin page (volatile schema fields), and
+// a volatile update must change the live health verdict and model instructions
+// without restarting the plugin.
+{
+  const defaults = Config({})
+  for (const key of ['turnsWatch', 'turnsSoft', 'turnsUrgent', 'stepsWatch', 'stepsSoft', 'stepsUrgent', 'contextWatch', 'contextSoft', 'contextUrgent', 'contextTokensWatch', 'contextTokensSoft', 'contextTokensUrgent', 'coldCacheBoost']) {
+    assert.equal(typeof defaults[key]?.get, 'function', `${key} must be a volatile config field`)
+    assert.equal(Config.dict[key].meta.volatile, true)
+  }
+  assert.equal(defaults.turnsSoft.get(), 20)
+  assert.equal(defaults.stepsSoft.get(), 500)
+  assert.ok(Config.dict.turnsSoft.meta.description.includes('50'))
+  const parsed = Config({ turnsSoft: 50, turnsUrgent: 60, stepsSoft: 1000, stepsUrgent: 1200, keepMe: 'yes' })
+  assert.equal(parsed.turnsSoft.get(), 50)
+  assert.equal(parsed.keepMe, 'yes')
+  assert.throws(() => Config({ turnsWatch: -1 }))
+  const minimums = Config({ turnsSoft: 5, turnsUrgent: 10, stepsSoft: 100, stepsUrgent: 200 })
+  assert.equal(minimums.turnsSoft.get(), 5, 'the schema stores fields independently; apply() orders them')
+
+  const resolved = Config({ turnsSoft: 50, turnsUrgent: 60, stepsSoft: 1000, stepsUrgent: 1200 })
+  const listeners = new Map()
+  let liveProjection
+  let livePolicy
+  const liveDisposers = []
+  const live = {
+    on(name, callback) { listeners.set(name, callback); return () => listeners.delete(name) },
+    effect(setup) { const dispose = setup(); liveDisposers.push(dispose); return dispose },
+    logger: { warn() {} },
+    sessionProjections: { register(definition) { liveProjection = definition; return Promise.resolve({ async dispose() {} }) } },
+    systemPrompt: {
+      section(section) { livePolicy = section; return () => {} },
+      context() { return () => {} },
+    },
+    tools: { register() { return () => {} } },
+  }
+  const disposed = await apply(live, resolved)
+  const youthful = { ...state, turn: 22, step: 677, handoffPending: [], handoffSucceeded: false }
+  const before = liveProjection.wire.view(youthful)
+  assert.equal(before.level, 'watch', '22 turns / 677 steps is only a watch when suggested at 50 / 1000')
+  assert.equal(before.metrics.find((row) => row.id === 'turns').level, 'watch')
+  assert.equal(before.metrics.find((row) => row.id === 'steps').level, 'watch')
+  assert.equal(before.metrics.find((row) => row.id === 'turns').soft, 50)
+  assert.equal(before.metrics.find((row) => row.id === 'steps').soft, 1000)
+  assert.match(livePolicy.text(), /recommended at turn 50, step 1000/)
+  // Simulate a volatile form edit: update the refs in place, then emit.
+  const writes = Object.getOwnPropertySymbols(resolved.turnsSoft).filter((key) => String(key).includes('volatile.write'))
+  assert.equal(writes.length, 1)
+  resolved.turnsSoft[writes[0]](35)
+  resolved.turnsUrgent[writes[0]](40)
+  resolved.stepsSoft[writes[0]](400)
+  resolved.stepsUrgent[writes[0]](800)
+  assert.equal(typeof listeners.get('loader/volatile-update'), 'function')
+  listeners.get('loader/volatile-update')()
+  const after = liveProjection.wire.view(youthful)
+  assert.equal(after.metrics.find((row) => row.id === 'turns').level, 'watch', '35 turns still only reaches the watch threshold')
+  assert.equal(after.metrics.find((row) => row.id === 'steps').level, 'recommended', '677 steps reaches the edited suggested threshold of 400')
+  assert.equal(after.level, 'recommended')
+  assert.equal(after.metrics.find((row) => row.id === 'steps').soft, 400)
+  assert.match(livePolicy.text(), /recommended at turn 35, step 400/)
+  for (const dispose of liveDisposers.reverse()) dispose?.()
+  disposed?.()
+}
 
 for (const dispose of cleanup.reverse()) dispose?.()
 await rm(temp, { recursive: true, force: true })

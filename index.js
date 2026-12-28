@@ -18,6 +18,7 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
+import Schema from '@deepseek-ai/schemastery'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
@@ -46,6 +47,15 @@ const DEFAULTS = Object.freeze({
   contextTokensSoft: 100000,
   contextTokensUrgent: 160000,
   coldCacheBoost: 0.5,
+  // Re-list the provider model catalog for the next-Session picker. 0 keeps
+  // the one startup read but disables periodic polling.
+  modelRefreshMs: 300000,
+  // Client display controls. percentDisplay: auto = show the dock percentage
+  // from watch upward, always = always, never = never (the tooltip keeps it).
+  percentDisplay: 'auto',
+  showTurns: true,
+  showSteps: true,
+  showContext: true,
   handoffDir: '.dsh/handoffs',
   language: 'zh',
   // Empty = use the localized built-in wording in the Client half. A non-empty
@@ -68,6 +78,28 @@ const DEFAULTS = Object.freeze({
 })
 
 const SUBAGENT_MODES = new Set(['off', 'keep', 'interrupt'])
+const PERCENT_DISPLAY_MODES = new Set(['auto', 'always', 'never'])
+
+/**
+ * Settings shown in the DSH plugin page. Health thresholds are volatile so a
+ * change takes effect without restarting the plugin; the Handoff panel only
+ * presents the current health and the handoff actions.
+ */
+export const Config = Schema.object({
+  turnsWatch: Schema.natural().max(1000000).default(DEFAULTS.turnsWatch).description('轮数 · 留意阈值（开始提醒留意）').volatile(),
+  turnsSoft: Schema.natural().max(1000000).default(DEFAULTS.turnsSoft).description('轮数 · 建议交接阈值（例如设为 50：到 50 轮才建议交接）').volatile(),
+  turnsUrgent: Schema.natural().max(1000000).default(DEFAULTS.turnsUrgent).description('轮数 · 尽快交接阈值（应不小于建议交接阈值）').volatile(),
+  stepsWatch: Schema.natural().max(1000000000).default(DEFAULTS.stepsWatch).description('步数 · 留意阈值').volatile(),
+  stepsSoft: Schema.natural().max(1000000000).default(DEFAULTS.stepsSoft).description('步数 · 建议交接阈值（例如设为 1000：到 1000 步才建议交接）').volatile(),
+  stepsUrgent: Schema.natural().max(1000000000).default(DEFAULTS.stepsUrgent).description('步数 · 尽快交接阈值（应不小于建议交接阈值）').volatile(),
+  contextWatch: Schema.number().min(0).max(1).step(0.01).default(DEFAULTS.contextWatch).description('上下文占比 · 留意阈值（0.4 表示 40%）').volatile(),
+  contextSoft: Schema.number().min(0).max(1).step(0.01).default(DEFAULTS.contextSoft).description('上下文占比 · 建议交接阈值（0.6 表示 60%）').volatile(),
+  contextUrgent: Schema.number().min(0).max(1).step(0.01).default(DEFAULTS.contextUrgent).description('上下文占比 · 尽快交接阈值（0.85 表示 85%）').volatile(),
+  contextTokensWatch: Schema.number().min(0).max(1000000000).step(1000).default(DEFAULTS.contextTokensWatch).description('上下文 token 数 · 留意阈值').volatile(),
+  contextTokensSoft: Schema.number().min(0).max(1000000000).step(1000).default(DEFAULTS.contextTokensSoft).description('上下文 token 数 · 建议交接阈值').volatile(),
+  contextTokensUrgent: Schema.number().min(0).max(1000000000).step(1000).default(DEFAULTS.contextTokensUrgent).description('上下文 token 数 · 尽快交接阈值').volatile(),
+  coldCacheBoost: Schema.number().min(0).max(4).step(0.05).default(DEFAULTS.coldCacheBoost).description('冷缓存加成：0 关闭；越大，缓存命中率低时越早提醒（0–4）').volatile(),
+})
 
 /** Upper bound for a custom handoff instruction, in characters. */
 const HANDOFF_PROMPT_MAX = 4000
@@ -168,9 +200,21 @@ function clamp(value, minimum, maximum) {
   return Math.min(maximum, Math.max(minimum, value))
 }
 
+/** Resolve Schemastery volatile fields and plain config objects uniformly. */
+function unwrapConfig(raw) {
+  if (raw === null || typeof raw !== 'object') return {}
+  const source = typeof raw.get === 'function' ? raw.get() : raw
+  if (source === null || typeof source !== 'object') return {}
+  const input = {}
+  for (const [key, value] of Object.entries(source)) {
+    input[key] = value !== null && typeof value === 'object' && typeof value.get === 'function' ? value.get() : value
+  }
+  return input
+}
+
 /** Normalize the bundle config once; patch rows may be partial or absent. */
 function normalizeConfig(raw) {
-  const input = raw !== null && typeof raw === 'object' ? raw : {}
+  const input = unwrapConfig(raw)
   const turnsWatch = Math.max(0, finite(input.turnsWatch, DEFAULTS.turnsWatch))
   const turnsSoft = Math.max(turnsWatch, finite(input.turnsSoft, DEFAULTS.turnsSoft))
   const turnsUrgent = Math.max(turnsSoft, finite(input.turnsUrgent, DEFAULTS.turnsUrgent))
@@ -184,6 +228,10 @@ function normalizeConfig(raw) {
   const contextTokensSoft = Math.max(contextTokensWatch, finite(input.contextTokensSoft, DEFAULTS.contextTokensSoft))
   const contextTokensUrgent = Math.max(contextTokensSoft, finite(input.contextTokensUrgent, DEFAULTS.contextTokensUrgent))
   const coldCacheBoost = clamp(finite(input.coldCacheBoost, DEFAULTS.coldCacheBoost), 0, 4)
+  const modelRefreshMs = Math.round(clamp(finite(input.modelRefreshMs, DEFAULTS.modelRefreshMs), 0, 86400000))
+  const percentDisplay = PERCENT_DISPLAY_MODES.has(String(input.percentDisplay ?? '').toLowerCase())
+    ? String(input.percentDisplay).toLowerCase()
+    : DEFAULTS.percentDisplay
   const subagentMode = SUBAGENT_MODES.has(String(input.subagents ?? '').toLowerCase())
     ? String(input.subagents).toLowerCase()
     : DEFAULTS.subagents
@@ -201,6 +249,11 @@ function normalizeConfig(raw) {
     contextTokensSoft,
     contextTokensUrgent,
     coldCacheBoost,
+    modelRefreshMs,
+    percentDisplay,
+    showTurns: input.showTurns !== false,
+    showSteps: input.showSteps !== false,
+    showContext: input.showContext !== false,
     handoffDir: typeof input.handoffDir === 'string' && input.handoffDir.trim() !== '' ? input.handoffDir.trim() : DEFAULTS.handoffDir,
     language: String(input.language ?? DEFAULTS.language).toLowerCase().startsWith('en') ? 'en' : 'zh',
     handoffPrompt: typeof input.handoffPrompt === 'string' ? input.handoffPrompt.trim().slice(0, HANDOFF_PROMPT_MAX) : DEFAULTS.handoffPrompt,
@@ -971,6 +1024,27 @@ function normalizePath(value) {
 }
 
 /**
+ * Resolve a workspace's main directory across DSH versions.
+ * DSH 0.4 removed Workspace.path in favor of the default environment's
+ * main directory; older builds only expose workspace.path.
+ */
+function workspaceRoot(ctx, workspace) {
+  let root = workspace?.path
+  if (typeof workspace?.defaultEnvironmentId === 'string') {
+    try {
+      const environments = serviceOf(ctx, 'workspaceRegistry')?.environments
+      const resolved = typeof environments?.mainDirectory === 'function'
+        ? environments.mainDirectory(workspace.defaultEnvironmentId)
+        : undefined
+      if (typeof resolved === 'string' && resolved.trim() !== '') root = resolved
+    } catch {
+      // Fall back to workspace.path for hosts without environment directories.
+    }
+  }
+  return normalizePath(root)
+}
+
+/**
  * Whether the workspace registry holds this Session.
  * Returns true/false, or undefined when the registry cannot be read, so callers
  * can fall back to the weaker "log exists" check instead of failing hard.
@@ -997,7 +1071,8 @@ function workspaceFor(ctx, cwd) {
     let best
     let bestLength = -1
     for (const workspace of workspaces) {
-      const root = normalizePath(workspace.path)
+      const root = workspaceRoot(ctx, workspace)
+      if (root === '') continue
       const hit = target === root || target.startsWith(`${root}\\`) || target.startsWith(`${root}/`)
       if (hit && root.length > bestLength) {
         best = workspace
@@ -1485,7 +1560,8 @@ async function performHandoff(options) {
   let presetDropped = false
   let attachNote
   const workspace = workspaceFor(ctx, cwd)
-  const sameDirectory = workspace !== undefined && workspace.path.replace(/[\\/]+$/, '').toLowerCase() === cwd.replace(/[\\/]+$/, '').toLowerCase()
+  const workspaceDirectory = workspace !== undefined ? workspaceRoot(ctx, workspace) : ''
+  const sameDirectory = workspace !== undefined && workspaceDirectory === normalizePath(cwd)
   const preset = requestedPreset ?? session.header.agentPreset
   const createFreshSession = async () => {
     const request = sameDirectory ? { workspaceId: workspace.id } : { cwd }
@@ -1495,14 +1571,14 @@ async function performHandoff(options) {
       throw new Error('sessionController.create returned no sessionId')
     }
     if (workspace !== undefined && !sameDirectory) {
-      // A workspace only accepts Sessions whose cwd is its own root. When the old
-      // Session ran in a subdirectory (F:\project\notes inside F:\project) the
-      // attach is refused, but the new Session already exists with the right cwd,
-      // so keep it and report the grouping mismatch instead of failing the handoff.
+      // Older DSH builds only attach Sessions whose cwd is the workspace root.
+      // DSH 0.4 accepts the Session in a subdirectory; if a host still refuses,
+      // the new Session already exists with the right cwd, so keep it and report
+      // the grouping mismatch instead of failing the handoff.
       try {
         await workspace.attachSession?.(answer.sessionId)
       } catch (error) {
-        attachNote = `- Workspace: the new Session works in ${cwd}, a subdirectory of the workspace rooted at ${workspace.path}, so DSH keeps it out of that workspace (${String(error)})`
+        attachNote = `- Workspace: the new Session works in ${cwd}, while the workspace is rooted at ${workspaceDirectory}, and DSH refused to attach it to that workspace (${String(error)})`
       }
     }
     return answer
@@ -1675,6 +1751,10 @@ function registerProjection(ctx, config, getPresets, getModels) {
           contextTokensSoft: config.contextTokensSoft,
           contextTokensUrgent: config.contextTokensUrgent,
           coldCacheBoost: config.coldCacheBoost,
+          percentDisplay: config.percentDisplay,
+          showTurns: config.showTurns,
+          showSteps: config.showSteps,
+          showContext: config.showContext,
           metrics: [
             {
               id: 'turns',
@@ -1796,6 +1876,18 @@ export const inject = ['tools', 'systemPrompt', 'sessionProjections']
 /** Activate the bundle. */
 export async function apply(ctx, rawConfig) {
   const config = normalizeConfig(rawConfig)
+  // A volatile settings change keeps this activation alive and updates the
+  // config references in place. Refresh our normalized copy so the projection,
+  // system prompt and tool all judge health with the new thresholds.
+  if (typeof ctx.on === 'function') {
+    ctx.on('loader/volatile-update', () => {
+      try {
+        Object.assign(config, normalizeConfig(rawConfig))
+      } catch (error) {
+        ctx.logger?.warn?.(`session-handoff: could not apply updated settings (${String(error)})`)
+      }
+    })
+  }
   const completed = new Map()
   const inFlight = new Map()
   let presets = []
@@ -1872,7 +1964,11 @@ export async function apply(ctx, rawConfig) {
       if (!stopped) models = rows
     }
     void refreshModels()
-    modelTimer = setInterval(() => { void refreshModels() }, 300000)
+    // Keep the startup read so the picker has a catalog immediately, but let
+    // profile config opt out of the periodic provider-catalog polling.
+    if (config.modelRefreshMs > 0) {
+      modelTimer = setInterval(() => { void refreshModels() }, config.modelRefreshMs)
+    }
 
     const disposers = []
     // Each contribution is installed independently: a DSH build that changes
@@ -1890,7 +1986,7 @@ export async function apply(ctx, rawConfig) {
     install('the Session policy section', () => ctx.systemPrompt.section({
       name: 'session-handoff-policy',
       order: 650,
-      text: policyText(config),
+      text: () => policyText(config),
     }))
     install('the pressure context block', () => ctx.systemPrompt.context({
       name: 'session-handoff-pressure',

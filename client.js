@@ -32,11 +32,11 @@ window.__ModuleLoader__.load({
     }
 
     const PROJECTION_KEY = 'sessionHandoffPressure'
+    const SETTINGS_SLOT_KEY = 'dsh-handoff-session#session-handoff'
 
     const DICT = {
       zh: {
         title: '会话交接',
-        subtitle: '长会话的健康检查',
         health: '健康',
         watch: '留意',
         recommended: '建议交接',
@@ -46,6 +46,9 @@ window.__ModuleLoader__.load({
         recommendedDesc: '现在适合在下一个检查点交接，避免后半程开始漏细节。',
         urgentDesc: '上下文已经很重，建议尽快收尾当前动作并交接。',
         context: '上下文',
+        token: 'Token',
+        effectiveContext: '有效上下文',
+        tokenThresholds: 'Token 阈值：留意 {watch} · 建议 {soft} · 尽快 {urgent}',
         turns: '轮数',
         steps: '步数',
         mode: '下个会话模式',
@@ -60,9 +63,6 @@ window.__ModuleLoader__.load({
         modelNone: '暂无可用模型',
         modelPrompt: '下个会话模型：{model}。请在调用 session_handoff 时把 model 设为 "{model}"。',
         threshold: '建议阈值',
-        step1: '写入交接文档',
-        step2: '开启新会话',
-        step3: '自动继续工作',
         later: '稍后',
         now: '现在交接',
         early: '提前交接',
@@ -76,7 +76,6 @@ window.__ModuleLoader__.load({
         open: '查看',
         close: '关闭',
         aria: '会话交接状态',
-        note: '点击后会发送一条交接指令；模型会先判断当前是否处于可安全停下的检查点。',
         unavailable: '当前会话不可输入，无法发起交接。',
         handoffPrompt: '当前会话压力等级：{level}（上下文 {pct}，{turn} 轮，{step} 步）。请现在执行会话交接：先判断当前是否处于可安全停下的检查点；如果是，就写一份完整交接文档并调用 session_handoff 开启新会话；如果不是，请说明还差哪一步，完成后再交接。',
         promptTitle: '交接提示词',
@@ -88,10 +87,42 @@ window.__ModuleLoader__.load({
         promptSourceConfig: '当前使用插件配置里的文案，点「编辑」可在这台设备上覆盖。',
         promptSave: '保存',
         promptReset: '恢复默认',
+        moreOptions: '更多选项',
+        settingsSummary: '轮数、步数、上下文、token 与冷缓存健康交接阈值',
+        settingsHint: '任一指标到阈值时，面板提示等级随之变化。保存后无需重载插件，下一次评估生效。',
+        settingsGroupTurns: '轮数',
+        settingsGroupSteps: '步数',
+        settingsGroupContext: '上下文占比',
+        settingsGroupContextTokens: '上下文 token 数',
+        settingsGroupCold: '冷缓存加成',
+        settingsWatch: '留意',
+        settingsRecommended: '建议交接',
+        settingsUrgent: '尽快交接',
+        settingsUnitTurns: '轮',
+        settingsUnitSteps: '步',
+        settingsUnitPercent: '%',
+        settingsUnitTokens: 'token',
+        settingsColdHint: '0 关闭；越大，缓存命中率低时越早提醒（0–4）。',
+        settingsSave: '保存',
+        settingsSaving: '保存中…',
+        settingsReset: '恢复默认',
+        settingsResetting: '恢复中…',
+        settingsSaved: '已保存，下一次评估生效。',
+        settingsSaveRejected: '保存被拒绝，请检查数值或刷新后重试。',
+        settingsSaveFailed: '保存失败，请重试。',
+        settingsResetDone: '已恢复默认阈值。',
+        settingsResetRejected: '恢复默认被拒绝，请刷新后重试。',
+        settingsResetFailed: '恢复默认失败，请重试。',
+        settingsLoading: '正在读取阈值…',
+        settingsUnavailable: '当前无法读取插件配置。',
+        settingsReadOnly: '当前配置只读，无法修改。',
+        settingsErrorNumber: '请填写「{field}」的数值。',
+        settingsErrorInteger: '「{field}」必须是整数。',
+        settingsErrorRange: '「{field}」需在 {min}–{max} 之间。',
+        settingsErrorOrder: '「{group}」需满足 留意 ≤ 建议交接 ≤ 尽快交接。',
       },
       en: {
         title: 'Session handoff',
-        subtitle: 'A health check for long conversations',
         health: 'Healthy',
         watch: 'Watch',
         recommended: 'Handoff recommended',
@@ -101,6 +132,9 @@ window.__ModuleLoader__.load({
         recommendedDesc: 'A good moment to hand off at the next checkpoint, before details start slipping.',
         urgentDesc: 'Context is heavy. Wrap up the current atomic step and hand off soon.',
         context: 'Context',
+        token: 'Token',
+        effectiveContext: 'Effective context',
+        tokenThresholds: 'Token thresholds: watch {watch} · recommended {soft} · urgent {urgent}',
         turns: 'Turns',
         steps: 'Steps',
         mode: 'Next session mode',
@@ -115,9 +149,6 @@ window.__ModuleLoader__.load({
         modelNone: 'No models available',
         modelPrompt: 'Next session model: {model}. When calling session_handoff, set model to "{model}".',
         threshold: 'Suggested at',
-        step1: 'Write the handoff',
-        step2: 'Open a fresh session',
-        step3: 'Continue automatically',
         later: 'Later',
         now: 'Hand off now',
         early: 'Hand off early',
@@ -131,7 +162,6 @@ window.__ModuleLoader__.load({
         open: 'Details',
         close: 'Close',
         aria: 'Session handoff status',
-        note: 'Clicking sends a handoff request. The model first checks whether this is a safe checkpoint.',
         unavailable: 'This session cannot accept input right now.',
         handoffPrompt: 'Current session pressure: {level} (context {pct}, {turn} turns, {step} steps). Please perform the session handoff now: first decide whether this is a safe checkpoint. If it is, write a complete handoff and call session_handoff to open a fresh session. If not, state exactly what remains, finish it, then hand off.',
         promptTitle: 'Handoff instruction',
@@ -143,6 +173,39 @@ window.__ModuleLoader__.load({
         promptSourceConfig: 'Using the wording from the plugin config. Edit it to override on this device.',
         promptSave: 'Save',
         promptReset: 'Reset',
+        moreOptions: 'More options',
+        settingsSummary: 'Health thresholds for turns, steps, context, tokens and cold-cache boost',
+        settingsHint: 'Higher levels update when an indicator crosses its threshold. Saving applies on the next evaluation without reloading the plugin.',
+        settingsGroupTurns: 'Turns',
+        settingsGroupSteps: 'Steps',
+        settingsGroupContext: 'Context ratio',
+        settingsGroupContextTokens: 'Context tokens',
+        settingsGroupCold: 'Cold-cache boost',
+        settingsWatch: 'Watch',
+        settingsRecommended: 'Recommended',
+        settingsUrgent: 'Urgent',
+        settingsUnitTurns: 'turns',
+        settingsUnitSteps: 'steps',
+        settingsUnitPercent: '%',
+        settingsUnitTokens: 'tokens',
+        settingsColdHint: '0 disables; higher values warn earlier when cache hits are low (0–4).',
+        settingsSave: 'Save',
+        settingsSaving: 'Saving…',
+        settingsReset: 'Reset to defaults',
+        settingsResetting: 'Resetting…',
+        settingsSaved: 'Saved. Applies on the next evaluation.',
+        settingsSaveRejected: 'Save was refused. Check the values or refresh and try again.',
+        settingsSaveFailed: 'Save failed. Try again.',
+        settingsResetDone: 'Thresholds reset to defaults.',
+        settingsResetRejected: 'Reset was refused. Refresh and try again.',
+        settingsResetFailed: 'Reset failed. Try again.',
+        settingsLoading: 'Loading thresholds…',
+        settingsUnavailable: 'Plugin configuration is unavailable.',
+        settingsReadOnly: 'This configuration is read-only.',
+        settingsErrorNumber: 'Enter a number for “{field}”.',
+        settingsErrorInteger: '“{field}” must be an integer.',
+        settingsErrorRange: '“{field}” must be between {min} and {max}.',
+        settingsErrorOrder: '“{group}” must satisfy Watch ≤ Recommended ≤ Urgent.',
       },
     }
 
@@ -193,6 +256,342 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // Host projection options (profile config) remain optional display controls.
+    function normalizePercentMode(value) {
+      return value === 'always' || value === 'never' ? value : 'auto'
+    }
+
+    // Threshold form shown by the Plugin Manager in the row config slot. The
+    // package's Config export supplies the namespace (`session-handoff`); this
+    // client half only renders the fields and sends profile patch operations.
+    const SETTINGS_GROUPS = [
+      {
+        id: 'turns',
+        labelKey: 'settingsGroupTurns',
+        unitKey: 'settingsUnitTurns',
+        fields: [
+          { key: 'turnsWatch', labelKey: 'settingsWatch', min: 0, max: 1000000, step: 1, integer: true },
+          { key: 'turnsSoft', labelKey: 'settingsRecommended', min: 0, max: 1000000, step: 1, integer: true },
+          { key: 'turnsUrgent', labelKey: 'settingsUrgent', min: 0, max: 1000000, step: 1, integer: true },
+        ],
+      },
+      {
+        id: 'steps',
+        labelKey: 'settingsGroupSteps',
+        unitKey: 'settingsUnitSteps',
+        fields: [
+          { key: 'stepsWatch', labelKey: 'settingsWatch', min: 0, max: 1000000000, step: 1, integer: true },
+          { key: 'stepsSoft', labelKey: 'settingsRecommended', min: 0, max: 1000000000, step: 1, integer: true },
+          { key: 'stepsUrgent', labelKey: 'settingsUrgent', min: 0, max: 1000000000, step: 1, integer: true },
+        ],
+      },
+      {
+        id: 'context',
+        labelKey: 'settingsGroupContext',
+        unitKey: 'settingsUnitPercent',
+        scale: 100,
+        fields: [
+          { key: 'contextWatch', labelKey: 'settingsWatch', min: 0, max: 100, step: 1, integer: true },
+          { key: 'contextSoft', labelKey: 'settingsRecommended', min: 0, max: 100, step: 1, integer: true },
+          { key: 'contextUrgent', labelKey: 'settingsUrgent', min: 0, max: 100, step: 1, integer: true },
+        ],
+      },
+      {
+        id: 'contextTokens',
+        labelKey: 'settingsGroupContextTokens',
+        unitKey: 'settingsUnitTokens',
+        fields: [
+          { key: 'contextTokensWatch', labelKey: 'settingsWatch', min: 0, max: 1000000000, step: 1000, integer: true },
+          { key: 'contextTokensSoft', labelKey: 'settingsRecommended', min: 0, max: 1000000000, step: 1000, integer: true },
+          { key: 'contextTokensUrgent', labelKey: 'settingsUrgent', min: 0, max: 1000000000, step: 1000, integer: true },
+        ],
+      },
+      {
+        id: 'cold',
+        labelKey: 'settingsGroupCold',
+        fields: [{ key: 'coldCacheBoost', labelKey: null, min: 0, max: 4, step: 0.05, integer: false }],
+      },
+    ]
+
+    const SETTINGS_FIELDS = SETTINGS_GROUPS.flatMap((group) =>
+      group.fields.map((field) => ({ group, field })),
+    )
+
+    function formatText(template, values) {
+      let out = String(template)
+      for (const [key, value] of Object.entries(values)) {
+        out = out.replaceAll(`{${key}}`, String(value))
+      }
+      return out
+    }
+
+    function settingsDisplayValue(group, field, raw) {
+      const number = Number(raw)
+      if (!Number.isFinite(number)) return ''
+      if (group.scale) return String(Math.round(number * group.scale * 100) / 100)
+      return String(number)
+    }
+
+    function settingsFieldLabel(group, field, t) {
+      return field.labelKey === null
+        ? t(group.labelKey)
+        : `${t(group.labelKey)} · ${t(field.labelKey)}`
+    }
+
+    function evaluateSettings(value, drafts, t) {
+      const values = {}
+      const ops = []
+      const source = value !== null && typeof value === 'object' ? value : {}
+      for (const group of SETTINGS_GROUPS) {
+        for (const field of group.fields) {
+          const label = settingsFieldLabel(group, field, t)
+          const display = Object.prototype.hasOwnProperty.call(drafts, field.key)
+            ? drafts[field.key]
+            : settingsDisplayValue(group, field, source[field.key])
+          const text = typeof display === 'string' ? display.trim() : ''
+          if (text === '' || !Number.isFinite(Number(text))) {
+            return {
+              ok: false,
+              error: formatText(t('settingsErrorNumber'), { field: label }),
+              badField: field.key,
+              ops: [],
+              values,
+            }
+          }
+          const number = Number(text)
+          if (field.integer === true && !Number.isInteger(number)) {
+            return {
+              ok: false,
+              error: formatText(t('settingsErrorInteger'), { field: label }),
+              badField: field.key,
+              ops: [],
+              values,
+            }
+          }
+          if (number < field.min || number > field.max) {
+            return {
+              ok: false,
+              error: formatText(t('settingsErrorRange'), {
+                field: label,
+                min: field.min,
+                max: field.max,
+              }),
+              badField: field.key,
+              ops: [],
+              values,
+            }
+          }
+          const normalized = group.scale
+            ? Math.round((number / group.scale) * 10000) / 10000
+            : number
+          values[field.key] = normalized
+          if (Object.prototype.hasOwnProperty.call(drafts, field.key)) {
+            const current = Number(source[field.key])
+            if (!Number.isFinite(current) || Math.abs(current - normalized) > 1e-12) {
+              ops.push({ op: 'set', path: [field.key], value: normalized })
+            }
+          }
+        }
+        if (group.fields.length === 3) {
+          const watch = values[group.fields[0].key]
+          const soft = values[group.fields[1].key]
+          const urgent = values[group.fields[2].key]
+          if (watch > soft || soft > urgent) {
+            return {
+              ok: false,
+              error: formatText(t('settingsErrorOrder'), { group: t(group.labelKey) }),
+              badField: null,
+              ops: [],
+              values,
+            }
+          }
+        }
+      }
+      return { ok: true, error: '', badField: null, ops, values }
+    }
+
+    function HandoffSettings(props) {
+      const { view, form, t } = props
+      const [drafts, setDrafts] = React.useState({})
+      const [notice, setNotice] = React.useState(null)
+      const [busy, setBusy] = React.useState('')
+      const style = h('style', { key: 'dsh-handoff-settings-styles' }, styles)
+
+      if (view === 'summary') return t('settingsSummary')
+
+      const state = form !== null && typeof form === 'object' ? form.state : undefined
+      const status = typeof state?.status === 'string' ? state.status : 'unavailable'
+      if (status !== 'ready' || state?.value === undefined || state.value === null) {
+        const message = status === 'loading' ? t('settingsLoading') : t('settingsUnavailable')
+        return h(
+          'div',
+          {
+            className: 'dsh-handoff-settings dsh-handoff-settings-state',
+            'data-status': status,
+          },
+          style,
+          h('p', { className: 'dsh-handoff-settings-hint', role: 'status' }, message),
+        )
+      }
+
+      const writable = state.writable === true && typeof form.mutate === 'function'
+      const disabled = !writable || busy !== ''
+      const checked = evaluateSettings(state.value, drafts, t)
+      const revision = state.revision
+
+      const updateField = (field) => (event) => {
+        const next = event?.target?.value
+        setNotice(null)
+        setDrafts((previous) => ({
+          ...(previous !== null && typeof previous === 'object' ? previous : {}),
+          [field.key]: next === undefined || next === null ? '' : String(next),
+        }))
+      }
+
+      const save = async () => {
+        if (disabled || !checked.ok || checked.ops.length === 0) return
+        const snapshot = { ...drafts }
+        setBusy('save')
+        try {
+          const accepted = await form.mutate(checked.ops, revision)
+          if (accepted === true) {
+            setDrafts(snapshot)
+            setNotice({ kind: 'ok', text: t('settingsSaved') })
+          } else {
+            setNotice({ kind: 'error', text: t('settingsSaveRejected') })
+          }
+        } catch {
+          setNotice({ kind: 'error', text: t('settingsSaveFailed') })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const reset = async () => {
+        if (disabled) return
+        setBusy('reset')
+        try {
+          const accepted = await form.mutate(
+            SETTINGS_FIELDS.map(({ field }) => ({ op: 'unset', path: [field.key] })),
+            revision,
+          )
+          if (accepted === true) {
+            setDrafts({})
+            setNotice({ kind: 'ok', text: t('settingsResetDone') })
+          } else {
+            setNotice({ kind: 'error', text: t('settingsResetRejected') })
+          }
+        } catch {
+          setNotice({ kind: 'error', text: t('settingsResetFailed') })
+        } finally {
+          setBusy('')
+        }
+      }
+
+      return h(
+        'div',
+        {
+          className: 'dsh-handoff-settings',
+          'data-status': status,
+          'aria-busy': busy !== '' ? 'true' : undefined,
+        },
+        style,
+        h('p', { id: 'dsh-handoff-settings-hint', className: 'dsh-handoff-settings-hint' }, t('settingsHint')),
+        ...SETTINGS_GROUPS.map((group) => {
+          const isCold = group.id === 'cold'
+          return h(
+            'fieldset',
+            { className: 'dsh-handoff-settings-group', key: group.id },
+            h('legend', { className: 'dsh-handoff-settings-legend' }, t(group.labelKey)),
+            h(
+              'div',
+              { className: 'dsh-handoff-settings-grid' },
+              ...group.fields.map((field) => {
+                const inputId = `dsh-handoff-config-${field.key}`
+                const display = Object.prototype.hasOwnProperty.call(drafts, field.key)
+                  ? drafts[field.key]
+                  : settingsDisplayValue(group, field, state.value[field.key])
+                const visualLabel = field.labelKey === null ? t(group.labelKey) : t(field.labelKey)
+                return h(
+                  'label',
+                  { className: 'dsh-handoff-settings-field', htmlFor: inputId, key: field.key },
+                  h('span', { className: 'dsh-handoff-settings-label' }, visualLabel),
+                  h(
+                    'span',
+                    { className: 'dsh-handoff-settings-control' },
+                    h('input', {
+                      id: inputId,
+                      className: 'dsh-handoff-settings-input',
+                      type: 'number',
+                      inputMode: field.integer ? 'numeric' : 'decimal',
+                      min: field.min,
+                      max: field.max,
+                      step: field.step,
+                      value: display,
+                      disabled,
+                      'aria-label': settingsFieldLabel(group, field, t),
+                      'aria-invalid': !checked.ok && checked.badField === field.key ? 'true' : undefined,
+                      onChange: updateField(field),
+                    }),
+                    group.unitKey
+                      ? h('span', { className: 'dsh-handoff-settings-unit' }, t(group.unitKey))
+                      : null,
+                  ),
+                )
+              }),
+            ),
+            isCold
+              ? h('p', { className: 'dsh-handoff-settings-field-hint' }, t('settingsColdHint'))
+              : null,
+          )
+        }),
+        !writable
+          ? h('p', { className: 'dsh-handoff-settings-note', role: 'status' }, t('settingsReadOnly'))
+          : null,
+        !checked.ok
+          ? h('p', { className: 'dsh-handoff-settings-error', role: 'alert' }, checked.error)
+          : null,
+        notice
+          ? h(
+              'p',
+              {
+                className:
+                  notice.kind === 'error'
+                    ? 'dsh-handoff-settings-error'
+                    : 'dsh-handoff-settings-note',
+                role: notice.kind === 'error' ? 'alert' : 'status',
+                'aria-live': 'polite',
+              },
+              notice.text,
+            )
+          : null,
+        h(
+          'div',
+          { className: 'dsh-handoff-settings-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsh-handoff-button dsh-handoff-button-secondary dsh-handoff-settings-reset',
+              disabled,
+              onClick: reset,
+            },
+            busy === 'reset' ? t('settingsResetting') : t('settingsReset'),
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsh-handoff-button dsh-handoff-button-primary dsh-handoff-settings-save',
+              disabled: disabled || !checked.ok || checked.ops.length === 0,
+              onClick: save,
+            },
+            busy === 'save' ? t('settingsSaving') : t('settingsSave'),
+          ),
+        ),
+      )
+    }
+
     function levelOf(value, watch, soft, urgent) {
       if (value >= urgent) return 'urgent'
       if (value >= soft) return 'recommended'
@@ -202,6 +601,23 @@ window.__ModuleLoader__.load({
 
     function pct(value) {
       return `${Math.round(value * 100)}%`
+    }
+
+    function formatTokens(value) {
+      const count = Math.max(0, Number(value) || 0)
+      if (count >= 1000000) {
+        const millions = count / 1000000
+        return `${millions >= 10 ? Math.round(millions) : millions.toFixed(1).replace(/\.0$/, '')}M`
+      }
+      if (count >= 1000) {
+        const thousands = count / 1000
+        return `${thousands >= 100 ? Math.round(thousands) : thousands.toFixed(1).replace(/\.0$/, '')}k`
+      }
+      return String(Math.round(count))
+    }
+
+    function knownLevel(level) {
+      return level === 'watch' || level === 'recommended' || level === 'urgent' ? level : 'low'
     }
 
     function metricValue(id, metric, view) {
@@ -241,8 +657,51 @@ window.__ModuleLoader__.load({
       const info = metricValue(id, metric, view)
       const ratio = Math.max(0, Math.min(1, info.value / (info.urgent || 1)))
       const softRatio = Math.max(0, Math.min(1, info.soft / (info.urgent || 1)))
-      const color = LEVEL_COLOR[metric.level] ?? LEVEL_COLOR.low
+      // Colour this bar by its own metric. For context that is the raw ratio:
+      // an absolute Token threshold or a cold-cache boost must not paint a tiny
+      // ratio bar amber. Those drivers are shown separately below.
+      const color = LEVEL_COLOR[id === 'context'
+        ? levelOf(info.value, Number(metric.watch) || 0, info.soft, info.urgent)
+        : knownLevel(metric.level)] ?? LEVEL_COLOR.low
       const label = id === 'turns' ? t('turns') : id === 'steps' ? t('steps') : t('context')
+      let details = null
+      if (id === 'context') {
+        const rows = []
+        const tokenCount = Math.max(0, Number(view.tokenCount) || 0)
+        const tokenWatch = Number(view.contextTokensWatch) || 0
+        const tokenSoft = Number(view.contextTokensSoft) || 0
+        const tokenUrgent = Number(view.contextTokensUrgent) || 0
+        if (tokenCount > 0 && tokenSoft > 0) {
+          const tokenLevel = knownLevel(view.tokenLevel)
+          rows.push(h(
+            'div',
+            {
+              className: 'dsh-handoff-metric-detail dsh-handoff-metric-token',
+              title: t('tokenThresholds')
+                .replace('{watch}', formatTokens(tokenWatch))
+                .replace('{soft}', formatTokens(tokenSoft))
+                .replace('{urgent}', formatTokens(tokenUrgent)),
+            },
+            h('span', { className: 'dsh-handoff-metric-label' }, t('token')),
+            h('span', { className: 'dsh-handoff-metric-value', style: { color: LEVEL_COLOR[tokenLevel] ?? LEVEL_COLOR.low } },
+              `${formatTokens(tokenCount)} / ${formatTokens(tokenSoft)}`),
+          ))
+        }
+        const rawRatio = Number(view.ratio) || 0
+        const effectiveRatio = Number(view.effectiveRatio)
+        if (Number.isFinite(effectiveRatio) && effectiveRatio > rawRatio + 0.005) {
+          const effectiveLevel = view.ratioLevel === undefined || view.ratioLevel === null
+            ? levelOf(effectiveRatio, Number(metric.watch) || 0, info.soft, info.urgent)
+            : knownLevel(view.ratioLevel)
+          rows.push(h(
+            'div',
+            { className: 'dsh-handoff-metric-detail dsh-handoff-metric-effective' },
+            h('span', { className: 'dsh-handoff-metric-label' }, t('effectiveContext')),
+            h('span', { className: 'dsh-handoff-metric-value', style: { color: LEVEL_COLOR[effectiveLevel] ?? LEVEL_COLOR.low } }, pct(effectiveRatio)),
+          ))
+        }
+        if (rows.length > 0) details = h('div', { className: 'dsh-handoff-metric-details' }, ...rows)
+      }
       return h(
         'div',
         { className: 'dsh-handoff-metric' },
@@ -270,6 +729,7 @@ window.__ModuleLoader__.load({
             title: `${t('threshold')} ${info.softDisplay}`,
           }),
         ),
+        details,
       )
     }
 
@@ -357,6 +817,26 @@ window.__ModuleLoader__.load({
       const models = Array.isArray(view?.models)
         ? view.models.filter((row) => row !== null && typeof row === 'object' && typeof row.id === 'string' && row.id !== '')
         : []
+      const showTurns = view?.showTurns !== false
+      const showSteps = view?.showSteps !== false
+      const showContext = view?.showContext !== false
+      const percentDisplay = normalizePercentMode(view?.percentDisplay)
+      const metrics = (Array.isArray(view?.metrics) ? view.metrics : []).filter((metric) =>
+        metric?.id === 'turns'
+          ? showTurns
+          : metric?.id === 'steps'
+            ? showSteps
+            : metric?.id === 'context'
+              ? showContext
+              : true,
+      )
+      const showPercent = showContext && (
+        percentDisplay === 'always'
+          ? true
+          : percentDisplay === 'never'
+            ? false
+            : level !== 'low'
+      )
       const succeeded = view?.handoffSucceeded === true
       const pending = view?.handoffPending === true || sent
       const accent = succeeded ? LEVEL_COLOR.low : LEVEL_COLOR[level] ?? LEVEL_COLOR.low
@@ -437,6 +917,21 @@ window.__ModuleLoader__.load({
         }
       }, [getSessions, getUiWorkspace, view?.newSessionId])
 
+      const tokenCount = Math.max(0, Number(view?.tokenCount) || 0)
+      const tokenLevel = knownLevel(view?.tokenLevel)
+      const tokenMeta = showContext && tokenCount > 0 && tokenLevel !== 'low'
+        ? ` · ${t('token')} ${formatTokens(tokenCount)}`
+        : ''
+      const effectiveRatio = Number(view?.effectiveRatio)
+      const effectiveMeta = showContext && Number.isFinite(effectiveRatio) && effectiveRatio > ratio + 0.005
+        ? ` · ${t('effectiveContext')} ${pct(effectiveRatio)}`
+        : ''
+      const barMeta = [
+        showContext ? `${t('context')} ${pct(ratio)}${tokenMeta}${effectiveMeta}` : '',
+        showTurns ? `${t('turns')} ${turn}` : '',
+        showSteps ? `${t('steps')} ${step}` : '',
+      ].filter((part) => part !== '').join(' · ')
+
       if (view === undefined || view === null) {
         return h(
           'div',
@@ -467,12 +962,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'dsh-handoff-pop-head' },
-              h(
-                'div',
-                { className: 'dsh-handoff-pop-title' },
-                h('strong', null, t('title')),
-                h('span', null, t('subtitle')),
-              ),
+              h('strong', { className: 'dsh-handoff-pop-title' }, t('title')),
               h(
                 'button',
                 {
@@ -495,14 +985,19 @@ window.__ModuleLoader__.load({
                 h('p', null, succeeded ? t('doneDesc') : levelDesc(t, level)),
               ),
             ),
-            h(
-              'div',
-              { className: 'dsh-handoff-metrics' },
-              ...(Array.isArray(view.metrics) ? view.metrics : []).map((metric) =>
-                h(MetricBar, { key: metric.id, id: metric.id, metric, view, t }),
+            metrics.length > 0 &&
+              h(
+                'div',
+                { className: 'dsh-handoff-metrics' },
+                ...metrics.map((metric) =>
+                  h(MetricBar, { key: metric.id, id: metric.id, metric, view, t }),
+                ),
               ),
-            ),
-            presets.length > 0 &&
+            h(
+              'details',
+              { className: 'dsh-handoff-more' },
+              h('summary', { className: 'dsh-handoff-more-summary' }, t('moreOptions')),
+              presets.length > 0 &&
               h(
                 'div',
                 { className: 'dsh-handoff-mode' },
@@ -604,14 +1099,6 @@ window.__ModuleLoader__.load({
                   )
                 : h('p', { className: 'dsh-handoff-prompt-current' }, promptSource),
             ),
-            h(
-              'div',
-              { className: 'dsh-handoff-flow' },
-              h('span', null, t('step1')),
-              h('span', { className: 'dsh-handoff-arrow' }, '→'),
-              h('span', null, t('step2')),
-              h('span', { className: 'dsh-handoff-arrow' }, '→'),
-              h('span', null, t('step3')),
             ),
             h(
               'div',
@@ -638,7 +1125,6 @@ window.__ModuleLoader__.load({
                 canOpen ? t('openNew') : succeeded ? t('done') : pending ? t('handoff') : level === 'low' ? t('early') : t('now'),
               ),
             ),
-            h('p', { className: 'dsh-handoff-note' }, t('note')),
           ),
         h(
           'button',
@@ -649,10 +1135,14 @@ window.__ModuleLoader__.load({
             'aria-expanded': open ? 'true' : 'false',
             'aria-label': canOpen
               ? t('openNew')
-              : `${t('title')} · ${t('context')} ${pct(ratio)} · ${t('turns')} ${turn} · ${t('steps')} ${step}`,
+              : barMeta === ''
+                ? t('title')
+                : `${t('title')} · ${barMeta}`,
             title: canOpen
               ? `${t('openNew')} · ${view.newSessionId}`
-              : `${levelLabel(t, level)} · ${t('context')} ${pct(ratio)} · ${t('turns')} ${turn} · ${t('steps')} ${step}`,
+              : barMeta === ''
+                ? levelLabel(t, level)
+                : `${levelLabel(t, level)} · ${barMeta}`,
             style: { color: accent },
             onClick: canOpen ? openNewSession : () => setOpen((value) => !value),
           },
@@ -692,7 +1182,7 @@ window.__ModuleLoader__.load({
             )
           })(),
           h('span', { className: 'dsh-handoff-title' }, canOpen ? t('openNew') : t('title')),
-          !canOpen && h('span', { className: 'dsh-handoff-pct' }, pct(ratio)),
+          !canOpen && showPercent && h('span', { className: 'dsh-handoff-pct' }, pct(ratio)),
         ),
       )
     }
@@ -780,7 +1270,7 @@ window.__ModuleLoader__.load({
         right: 0;
         bottom: calc(100% + 6px);
         left: auto;
-        width: min(360px, calc(100vw - 24px));
+        width: min(340px, calc(100vw - 24px));
         z-index: 40;
         max-height: min(62vh, 560px);
         overflow: auto;
@@ -792,17 +1282,12 @@ window.__ModuleLoader__.load({
       }
       .dsh-handoff-pop-head {
         display: flex;
-        align-items: flex-start;
         justify-content: space-between;
+        align-items: center;
         gap: 12px;
         margin-bottom: 10px;
       }
-      .dsh-handoff-pop-title { display: flex; flex-direction: column; gap: 2px; }
-      .dsh-handoff-pop-title strong { font-size: 13px; }
-      .dsh-handoff-pop-title span {
-        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.55));
-        font-size: 11px;
-      }
+      .dsh-handoff-pop-title { font-size: 13px; }
       .dsh-handoff-icon-button {
         width: 24px;
         height: 24px;
@@ -840,6 +1325,35 @@ window.__ModuleLoader__.load({
         line-height: 1.5;
       }
       .dsh-handoff-metrics { display: flex; flex-direction: column; gap: 9px; margin-bottom: 12px; }
+      .dsh-handoff-more {
+        margin-bottom: 12px;
+        padding-top: 8px;
+        border-top: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.1));
+      }
+      .dsh-handoff-more-summary {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-height: 28px;
+        padding: 0 2px;
+        border-radius: 6px;
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
+        font-size: 11px;
+        cursor: pointer;
+        list-style: none;
+        user-select: none;
+      }
+      .dsh-handoff-more-summary::-webkit-details-marker { display: none; }
+      .dsh-handoff-more-summary::after { content: '+'; font-size: 14px; line-height: 1; }
+      .dsh-handoff-more[open] > .dsh-handoff-more-summary::after { content: '−'; }
+      .dsh-handoff-more-summary:hover { background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.05)); }
+      .dsh-handoff-more-summary:focus-visible {
+        outline: 2px solid var(--dsw-static-blue-500, #2563eb);
+        outline-offset: 1px;
+      }
+      .dsh-handoff-more[open] > .dsh-handoff-more-summary { margin-bottom: 10px; }
+      .dsh-handoff-more .dsh-handoff-prompt:last-child { margin-bottom: 0; }
       .dsh-handoff-mode {
         display: flex;
         align-items: center;
@@ -872,6 +1386,29 @@ window.__ModuleLoader__.load({
       .dsh-handoff-metric-label { color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65)); }
       .dsh-handoff-metric-value strong { font-size: 11px; }
       .dsh-handoff-metric-soft { color: var(--dsw-alias-label-secondary, rgba(0,0,0,.45)); }
+      .dsh-handoff-metric-details {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        margin-top: 4px;
+      }
+      .dsh-handoff-metric-detail {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding-left: 8px;
+        border-left: 2px solid var(--dsw-alias-border-l1, rgba(0,0,0,.12));
+        font-size: 10px;
+        line-height: 1.45;
+      }
+      .dsh-handoff-metric-detail .dsh-handoff-metric-value {
+        min-width: 0;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
       .dsh-handoff-track {
         position: relative;
         height: 5px;
@@ -918,6 +1455,12 @@ window.__ModuleLoader__.load({
         cursor: pointer;
       }
       .dsh-handoff-link:hover { text-decoration: underline; }
+      .dsh-handoff-link:disabled { opacity: .45; cursor: default; text-decoration: none; }
+      .dsh-handoff-link:focus-visible,
+      .dsh-handoff-icon-button:focus-visible {
+        outline: 2px solid var(--dsw-static-blue-500, #2563eb);
+        outline-offset: 1px;
+      }
       .dsh-handoff-prompt-current {
         margin: 4px 0 0;
         color: var(--dsw-alias-label-secondary, rgba(0,0,0,.6));
@@ -956,15 +1499,6 @@ window.__ModuleLoader__.load({
         justify-content: space-between;
         gap: 8px;
       }
-      .dsh-handoff-flow {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 5px;
-        margin-bottom: 12px;
-        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
-        font-size: 11px;
-      }      .dsh-handoff-arrow { opacity: .5; }
       .dsh-handoff-actions { display: flex; justify-content: flex-end; gap: 8px; }
       .dsh-handoff-button {
         min-height: 30px;
@@ -975,6 +1509,10 @@ window.__ModuleLoader__.load({
         cursor: pointer;
       }
       .dsh-handoff-button:disabled { opacity: .5; cursor: default; }
+      .dsh-handoff-button:focus-visible {
+        outline: 2px solid var(--dsw-static-blue-500, #2563eb);
+        outline-offset: 1px;
+      }
       .dsh-handoff-button-secondary {
         border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.12));
         background: transparent;
@@ -986,11 +1524,110 @@ window.__ModuleLoader__.load({
         color: #fff;
       }
       .dsh-handoff-button-primary:hover { filter: brightness(1.05); }
-      .dsh-handoff-note {
-        margin: 9px 0 0;
-        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.5));
+      .dsh-handoff-settings {
+        min-width: 0;
+        max-width: 760px;
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+        font-family: inherit;
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      .dsh-handoff-settings-hint {
+        margin: 0 0 12px;
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
+        font-size: 11px;
+        line-height: 1.6;
+        overflow-wrap: anywhere;
+      }
+      .dsh-handoff-settings-state { padding: 2px 0; }
+      .dsh-handoff-settings-group {
+        min-width: 0;
+        margin: 0 0 12px;
+        padding: 0;
+        border: 0;
+      }
+      .dsh-handoff-settings-legend {
+        margin: 0 0 6px;
+        padding: 0;
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1.5;
+      }
+      .dsh-handoff-settings-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+        gap: 8px;
+      }
+      .dsh-handoff-settings-field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 0;
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
+        font-size: 11px;
+      }
+      .dsh-handoff-settings-label { overflow-wrap: anywhere; }
+      .dsh-handoff-settings-control {
+        display: flex;
+        align-items: center;
+        gap: 5px;
+        min-width: 0;
+      }
+      .dsh-handoff-settings-input {
+        width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+        min-height: 30px;
+        padding: 4px 7px;
+        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.14));
+        border-radius: 7px;
+        background: var(--dsw-alias-bg-layer-1, #fff);
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+        font: inherit;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      .dsh-handoff-settings-input:focus-visible {
+        outline: 2px solid var(--dsw-static-blue-500, #2563eb);
+        outline-offset: 1px;
+      }
+      .dsh-handoff-settings-input:disabled { opacity: .55; cursor: not-allowed; }
+      .dsh-handoff-settings-unit {
+        flex: 0 0 auto;
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.55));
+        font-size: 10px;
+        white-space: nowrap;
+      }
+      .dsh-handoff-settings-field-hint {
+        margin: 6px 0 0;
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.55));
         font-size: 10px;
         line-height: 1.5;
+        overflow-wrap: anywhere;
+      }
+      .dsh-handoff-settings-note,
+      .dsh-handoff-settings-error {
+        margin: 8px 0 0;
+        padding: 7px 9px;
+        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.12));
+        border-radius: 8px;
+        background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.04));
+        font-size: 11px;
+        line-height: 1.5;
+        overflow-wrap: anywhere;
+      }
+      .dsh-handoff-settings-note { color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65)); }
+      .dsh-handoff-settings-error {
+        border-color: var(--dsw-alias-state-error-primary, #dc2626);
+        color: var(--dsw-alias-state-error-primary, #dc2626);
+      }
+      .dsh-handoff-settings-actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 12px;
       }
     `
 
@@ -1048,6 +1685,20 @@ window.__ModuleLoader__.load({
           )
         } catch (error) {
           ctx.logger?.warn?.(`session-handoff ui: composer dock unavailable (${String(error)}); the strip stays hidden`)
+        }
+
+        try {
+          ctx.slots.inject('plugins.row.config', () =>
+            ctx.slots.register(
+              {
+                name: 'plugins.row.config',
+                key: SETTINGS_SLOT_KEY,
+              },
+              (props) => h(HandoffSettings, { ...props, t }),
+            ),
+          )
+        } catch (error) {
+          ctx.logger?.warn?.(`session-handoff ui: plugin settings unavailable (${String(error)})`)
         }
       },
     }

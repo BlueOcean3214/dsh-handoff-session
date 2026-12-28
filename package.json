@@ -1,6 +1,6 @@
 {
   "name": "dsh-handoff-session",
-  "version": "0.10.1",
+  "version": "0.12.3",
   "description": "Automatic session handoff for DeepSeek Harness before long sessions degrade: migrates subagents and unfinished tasks to a fresh Session, lets you pick or inherit the next model and agent preset, adds a /handoff command, token-aware pressure thresholds, a live usage ring, and a searchable transcript.",
   "type": "module",
   "license": "MIT",
@@ -35,8 +35,7 @@
     "access": "public"
   },
   "engines": {
-    "node": ">=20",
-    "dsh": ">=0.2.0-rc.2 <0.4.0-0"
+    "node": ">=20"
   },
   "dsh": {
     "bundle": {
@@ -57,5 +56,8 @@
   "homepage": "https://github.com/BlueOcean3214/dsh-handoff-session#readme",
   "bugs": {
     "url": "https://github.com/BlueOcean3214/dsh-handoff-session/issues"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
   }
 }
