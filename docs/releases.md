@@ -4,9 +4,9 @@
 
 ## 发布准备状态
 
-待发布：
+已发布：
 
-- 待发布：`dsh-handoff-session@0.12.6`（2026-12-29，修复面板无法读取共享配置：`ConfigForms` 命名空间改用 Host 行名 `session-handoff`，保留插件管理设置槽位键 `dsh-handoff-session#session-handoff`，并声明 `configForms` 服务注入；交接面板四个「建议交接」分母支持点击内联编辑，`Enter`/失焦保存、`Esc` 取消，保存后与插件设置表单同步并热生效；面板缩至 344px 并改用 DSH 菜单/边框/圆角/文字 token 与更紧凑的信息层级，不恢复显示开关；保留 1M 默认 Token 阈值与占比/Token/有效上下文分别着色。四项本地检查通过，真实 DSH 界面已验证读取、900k 保存与 1M 恢复。**尚未发布**：npm 发布命令被 CC Safety Net 阻止，registry `latest` 仍为 `0.12.5`，`market/index.json` 仍指向 `0.12.4`）
+- 已发布：`dsh-handoff-session@0.12.6`（2026-12-29，修复面板无法读取共享配置：`ConfigForms` 命名空间改用 Host 行名 `session-handoff`，保留插件管理设置槽位键 `dsh-handoff-session#session-handoff`，并声明 `configForms` 服务注入；交接面板四个「建议交接」分母支持点击内联编辑，`Enter`/失焦保存、`Esc` 取消，保存后与插件设置表单同步并热生效；面板缩至 344px 并改用 DSH 菜单/边框/圆角/文字 token 与更紧凑的信息层级，不恢复显示开关；保留 1M 默认 Token 阈值与占比/Token/有效上下文分别着色。四项本地检查通过，真实 DSH 界面已验证读取、900k 保存与 1M 恢复。已发布到 npm 并作为 `latest`（registry 已核对 `latest=0.12.6`），已用 `node market/regen-index.mjs` 更新市场索引为 `dsh-handoff-session@0.12.6`，发布提交 `c54762e` 已推送）
 
 已发布：
 
