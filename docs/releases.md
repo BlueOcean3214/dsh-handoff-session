@@ -4,8 +4,13 @@
 
 ## 发布准备状态
 
+待发布：
+
+- 待发布：`dsh-handoff-session@0.12.6`（2026-12-29，修复面板无法读取共享配置：`ConfigForms` 命名空间改用 Host 行名 `session-handoff`，保留插件管理设置槽位键 `dsh-handoff-session#session-handoff`，并声明 `configForms` 服务注入；交接面板四个「建议交接」分母支持点击内联编辑，`Enter`/失焦保存、`Esc` 取消，保存后与插件设置表单同步并热生效；面板缩至 344px 并改用 DSH 菜单/边框/圆角/文字 token 与更紧凑的信息层级，不恢复显示开关；保留 1M 默认 Token 阈值与占比/Token/有效上下文分别着色。四项本地检查通过，真实 DSH 界面已验证读取、900k 保存与 1M 恢复。**尚未发布**：npm 发布命令被 CC Safety Net 阻止，registry `latest` 仍为 `0.12.5`，`market/index.json` 仍指向 `0.12.4`）
+
 已发布：
 
+- 已发布：`dsh-handoff-session@0.12.5`（2026-12-29，过渡版：加入交接面板建议阈值内联编辑并重做紧凑面板样式；但 `ConfigForms` 命名空间误用了槽位键，真实界面仍显示无法读取当前配置。已发布到 npm 且曾为 `latest`，由 0.12.6 修复，不建议使用该版本）
 - 已发布：`dsh-handoff-session@0.12.4`（2026-12-28，会话交接面板的「更多选项 → 交接阈值」现在直接提供 5 组 13 项健康阈值编辑，保存/恢复默认通过 Client 可选 `configForms` 共享服务写入，与插件管理的 Session Handoff 设置表单实时同步；上下文默认 Token 阈值提升为留意 `480000` / 建议 `1000000` / 尽快 `1600000`（建议 1M），占比阈值保持 `0.40`/`0.60`/`0.85`；仍不提供面板显示开关；四项本地检查通过，已重载为 `active`，已发布到 npm 并作为 `latest`，已用 `node market/regen-index.mjs` 更新市场索引）
 - 已发布：`dsh-handoff-session@0.12.3`（2026-12-28，修复上下文占比与绝对 Token 阈值混用同一颜色/提示造成「10% 就黄了」的误读：占比条只按占比着色，Token 单独一行显示当前/建议阈值并按 Token 等级着色，冷缓存另显示有效上下文；折叠条提示补充 Token 与有效上下文；四项本地检查通过，已重载为 `active`，已发布到 npm 并作为 `latest`（已用 `node market/regen-index.mjs` 更新市场索引））
 - 未发布（已被 0.12.3 取代）：`dsh-handoff-session@0.12.2`（2026-12-28，按用户反馈移除面板显示设置和浏览器显示覆盖，健康面板简化并将模式/模型/提示词收进「更多选项」；轮数、步数、上下文等健康阈值改由插件自注册到 DSH 插件行内 `plugins.row.config` 的设置表单调整（5 组 13 个字段，支持保存与恢复默认）；Host 监听 volatile 更新，保存后无需重载插件；四项自测检查通过，已重载为 `active`；从未发布到 npm）

@@ -33,6 +33,10 @@ window.__ModuleLoader__.load({
 
     const PROJECTION_KEY = 'sessionHandoffPressure'
     const SETTINGS_SLOT_KEY = 'dsh-handoff-session#session-handoff'
+    // ConfigForms namespaces are the Host entry's row id (the row's options.id),
+    // not the plugin-manager slot key above. The settings row itself calls
+    // configForms.get(row.rowId), which is 'session-handoff' for this bundle.
+    const SETTINGS_NAMESPACE = 'session-handoff'
 
     const DICT = {
       zh: {
@@ -63,6 +67,9 @@ window.__ModuleLoader__.load({
         modelNone: '暂无可用模型',
         modelPrompt: '下个会话模型：{model}。请在调用 session_handoff 时把 model 设为 "{model}"。',
         threshold: '建议阈值',
+        thresholdEdit: '点击修改建议交接阈值',
+        thresholdSaved: '阈值已保存，下一次评估生效。',
+        thresholdEditHint: '点击带虚线的数值即可修改 · Enter 保存 · Esc 取消',
         later: '稍后',
         now: '现在交接',
         early: '提前交接',
@@ -150,6 +157,9 @@ window.__ModuleLoader__.load({
         modelNone: 'No models available',
         modelPrompt: 'Next session model: {model}. When calling session_handoff, set model to "{model}".',
         threshold: 'Suggested at',
+        thresholdEdit: 'Click to edit the recommended threshold',
+        thresholdSaved: 'Threshold saved. Applies on the next evaluation.',
+        thresholdEditHint: 'Click a dashed value to edit · Enter saves · Esc cancels',
         later: 'Later',
         now: 'Hand off now',
         early: 'Hand off early',
@@ -604,56 +614,63 @@ window.__ModuleLoader__.load({
       writable: false,
     })
 
-    // The composer panel and the plugin settings page edit the same Host
-    // config entry. The plugin manager passes a form wrapper; here we obtain
-    // the shared ConfigFormController from Client's optional `configForms`
-    // service and subscribe to it so both views see the same values.
-    function PanelSettings(props) {
-      const { getConfigForms, t } = props
-      const controller = React.useMemo(() => {
-        try {
-          const service = typeof getConfigForms === 'function' ? getConfigForms() : undefined
-          if (service === null || service === undefined || typeof service.get !== 'function') return null
-          const found = service.get(SETTINGS_SLOT_KEY)
-          return found !== null && typeof found === 'object' ? found : null
-        } catch {
-          return null
-        }
-      }, [getConfigForms])
-
-      const subscribe = React.useCallback(
-        (listener) => {
-          if (controller !== null && typeof controller.subscribe === 'function') {
-            const stop = controller.subscribe(listener)
-            return typeof stop === 'function' ? stop : () => {}
-          }
-          return () => {}
+    // One recommended threshold rendered exactly where the panel shows it.
+    // Clicking / tapping the dashed value swaps it for a compact number input;
+    // Enter or blur commits through the shared config controller, Esc cancels.
+    function ThresholdControl(props) {
+      const { group, field, display, unit, threshold, t } = props
+      const label = settingsFieldLabel(group, field, t)
+      if (threshold?.editKey === field.key) {
+        return h(
+          'span',
+          { className: 'dsh-handoff-threshold-editor' },
+          h('input', {
+            id: `dsh-handoff-panel-threshold-${field.key}`,
+            className: 'dsh-handoff-threshold-input',
+            'data-threshold': field.key,
+            type: 'number',
+            inputMode: field.integer ? 'numeric' : 'decimal',
+            min: field.min,
+            max: field.max,
+            step: field.step,
+            value: threshold.draft,
+            disabled: threshold.busy === true,
+            autoFocus: true,
+            spellCheck: false,
+            'aria-label': label,
+            'aria-invalid': threshold.errorField === field.key ? 'true' : undefined,
+            onChange: (event) => threshold.onChange(event?.target?.value),
+            onBlur: () => threshold.onCommit(field.key),
+            onKeyDown: (event) => {
+              if (event?.key === 'Enter') {
+                event.preventDefault?.()
+                event.stopPropagation?.()
+                return threshold.onCommit(field.key)
+              }
+              if (event?.key === 'Escape') {
+                event.preventDefault?.()
+                event.stopPropagation?.()
+                threshold.onCancel()
+              }
+              return undefined
+            },
+          }),
+          unit ? h('span', { className: 'dsh-handoff-threshold-unit' }, unit) : null,
+        )
+      }
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'dsh-handoff-threshold-trigger',
+          'data-threshold': field.key,
+          disabled: threshold?.canEdit !== true,
+          title: threshold?.canEdit === true ? t('thresholdEdit') : threshold?.hint,
+          'aria-label': `${label}：${display}`,
+          onClick: () => threshold?.onBegin(field.key),
         },
-        [controller],
+        display,
       )
-      const getSnapshot = React.useCallback(() => {
-        if (controller === null || typeof controller.getSnapshot !== 'function') return UNAVAILABLE_CONFIG
-        try {
-          const snapshot = controller.getSnapshot()
-          return snapshot !== null && typeof snapshot === 'object' ? snapshot : UNAVAILABLE_CONFIG
-        } catch {
-          return UNAVAILABLE_CONFIG
-        }
-      }, [controller])
-      const state = React.useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
-      const form =
-        controller !== null && typeof controller.mutate === 'function'
-          ? {
-              state,
-              mutate: (ops, revision) => controller.mutate(ops, revision),
-            }
-          : { state, mutate: undefined }
-      return h(HandoffSettings, {
-        view: 'page',
-        form,
-        t,
-        idPrefix: 'dsh-handoff-panel-config',
-      })
     }
 
     function levelOf(value, watch, soft, urgent) {
@@ -717,7 +734,7 @@ window.__ModuleLoader__.load({
       return t('healthDesc')
     }
 
-    function MetricBar({ id, metric, view, t }) {
+    function MetricBar({ id, metric, view, t, threshold }) {
       const info = metricValue(id, metric, view)
       const ratio = Math.max(0, Math.min(1, info.value / (info.urgent || 1)))
       const softRatio = Math.max(0, Math.min(1, info.soft / (info.urgent || 1)))
@@ -728,6 +745,20 @@ window.__ModuleLoader__.load({
         ? levelOf(info.value, Number(metric.watch) || 0, info.soft, info.urgent)
         : knownLevel(metric.level)] ?? LEVEL_COLOR.low
       const label = id === 'turns' ? t('turns') : id === 'steps' ? t('steps') : t('context')
+      const softFieldKey = id === 'turns' ? 'turnsSoft' : id === 'steps' ? 'stepsSoft' : 'contextSoft'
+      const thresholdControl = (fieldKey, display, unit) => {
+        const entry = SETTINGS_FIELDS.find(({ field }) => field.key === fieldKey)
+        if (entry === undefined) return display
+        return h(ThresholdControl, {
+          key: fieldKey,
+          group: entry.group,
+          field: entry.field,
+          display,
+          unit,
+          threshold,
+          t,
+        })
+      }
       let details = null
       if (id === 'context') {
         const rows = []
@@ -735,7 +766,7 @@ window.__ModuleLoader__.load({
         const tokenWatch = Number(view.contextTokensWatch) || 0
         const tokenSoft = Number(view.contextTokensSoft) || 0
         const tokenUrgent = Number(view.contextTokensUrgent) || 0
-        if (tokenCount > 0 && tokenSoft > 0) {
+        if (tokenSoft > 0) {
           const tokenLevel = knownLevel(view.tokenLevel)
           rows.push(h(
             'div',
@@ -748,7 +779,9 @@ window.__ModuleLoader__.load({
             },
             h('span', { className: 'dsh-handoff-metric-label' }, t('token')),
             h('span', { className: 'dsh-handoff-metric-value', style: { color: LEVEL_COLOR[tokenLevel] ?? LEVEL_COLOR.low } },
-              `${formatTokens(tokenCount)} / ${formatTokens(tokenSoft)}`),
+              h('span', { className: 'dsh-handoff-metric-current' }, formatTokens(tokenCount)),
+              h('span', { className: 'dsh-handoff-metric-sep' }, ' / '),
+              thresholdControl('contextTokensSoft', formatTokens(tokenSoft), 'token')),
           ))
         }
         const rawRatio = Number(view.ratio) || 0
@@ -768,7 +801,7 @@ window.__ModuleLoader__.load({
       }
       return h(
         'div',
-        { className: 'dsh-handoff-metric' },
+        { className: 'dsh-handoff-metric', 'data-metric': id },
         h(
           'div',
           { className: 'dsh-handoff-metric-head' },
@@ -776,8 +809,9 @@ window.__ModuleLoader__.load({
           h(
             'span',
             { className: 'dsh-handoff-metric-value' },
-            h('strong', null, info.display),
-            h('span', { className: 'dsh-handoff-metric-soft' }, ` / ${info.softDisplay}`),
+            h('strong', { className: 'dsh-handoff-metric-current' }, info.display),
+            h('span', { className: 'dsh-handoff-metric-sep' }, ' / '),
+            thresholdControl(softFieldKey, info.softDisplay, id === 'context' ? '%' : ''),
           ),
         ),
         h(
@@ -800,6 +834,41 @@ window.__ModuleLoader__.load({
     function HandoffStrip(props) {
       const { useProjection, inputActions, sessionId, t, getUiWorkspace, getSessions, getConfigForms } = props
       const view = useProjection(PROJECTION_KEY)
+      // The composer panel and the plugin settings page read and write the
+      // same Host config entry through Client's shared ConfigFormController.
+      // The module declares configForms in its inject contract so this service
+      // is already present when the panel mounts; failures still degrade to a
+      // clear read-only hint instead of breaking the dock.
+      const configController = React.useMemo(() => {
+        try {
+          const service = typeof getConfigForms === 'function' ? getConfigForms() : undefined
+          if (service === null || service === undefined || typeof service.get !== 'function') return null
+          const found = service.get(SETTINGS_NAMESPACE)
+          return found !== null && typeof found === 'object' ? found : null
+        } catch {
+          return null
+        }
+      }, [getConfigForms])
+      const subscribeConfig = React.useCallback(
+        (listener) => {
+          if (configController !== null && typeof configController.subscribe === 'function') {
+            const stop = configController.subscribe(listener)
+            return typeof stop === 'function' ? stop : () => {}
+          }
+          return () => {}
+        },
+        [configController],
+      )
+      const getConfigSnapshot = React.useCallback(() => {
+        if (configController === null || typeof configController.getSnapshot !== 'function') return UNAVAILABLE_CONFIG
+        try {
+          const snapshot = configController.getSnapshot()
+          return snapshot !== null && typeof snapshot === 'object' ? snapshot : UNAVAILABLE_CONFIG
+        } catch {
+          return UNAVAILABLE_CONFIG
+        }
+      }, [configController])
+      const configState = React.useSyncExternalStore(subscribeConfig, getConfigSnapshot, getConfigSnapshot)
       const [open, setOpen] = React.useState(false)
       const [sent, setSent] = React.useState(false)
       const [preset, setPreset] = React.useState('')
@@ -807,6 +876,11 @@ window.__ModuleLoader__.load({
       const [editing, setEditing] = React.useState(false)
       const [draftPrompt, setDraftPrompt] = React.useState('')
       const [customPrompt, setCustomPrompt] = React.useState(readStoredPrompt())
+      const [thresholdEdit, setThresholdEdit] = React.useState('')
+      const [thresholdDraft, setThresholdDraft] = React.useState('')
+      const [thresholdNotice, setThresholdNotice] = React.useState(null)
+      const [thresholdBusy, setThresholdBusy] = React.useState(false)
+      const thresholdInFlight = React.useRef(false)
       const rootRef = React.useRef(null)
 
       React.useEffect(() => {
@@ -981,6 +1055,93 @@ window.__ModuleLoader__.load({
         }
       }, [getSessions, getUiWorkspace, view?.newSessionId])
 
+      const thresholdCanEdit =
+        configController !== null &&
+        typeof configController.mutate === 'function' &&
+        configState.status === 'ready' &&
+        configState.writable === true &&
+        configState.value !== null &&
+        typeof configState.value === 'object'
+      const thresholdHint = configState.status === 'loading'
+        ? t('settingsLoading')
+        : configState.status !== 'ready' || configState.value === null || typeof configState.value !== 'object'
+          ? t('settingsUnavailable')
+          : configController === null || typeof configController.mutate !== 'function' || configState.writable !== true
+            ? t('settingsReadOnly')
+            : t('thresholdEditHint')
+
+      const beginThresholdEdit = (fieldKey) => {
+        if (!thresholdCanEdit || thresholdBusy || thresholdInFlight.current) return
+        const entry = SETTINGS_FIELDS.find(({ field }) => field.key === fieldKey)
+        if (entry === undefined) return
+        setThresholdEdit(fieldKey)
+        setThresholdDraft(settingsDisplayValue(entry.group, entry.field, configState.value[fieldKey]))
+        setThresholdNotice(null)
+      }
+
+      const updateThresholdDraft = (value) => {
+        setThresholdDraft(value === undefined || value === null ? '' : String(value))
+        if (thresholdNotice?.kind === 'error') setThresholdNotice(null)
+      }
+
+      const cancelThresholdEdit = () => {
+        if (thresholdInFlight.current) return
+        setThresholdEdit('')
+        setThresholdDraft('')
+        setThresholdNotice(null)
+      }
+
+      const saveThreshold = async (fieldKey) => {
+        if (thresholdInFlight.current) return
+        if (!thresholdCanEdit) {
+          setThresholdNotice({ kind: 'error', text: thresholdHint })
+          return
+        }
+        // Reuse the same validator as the plugin settings form: it checks every
+        // threshold, sends only the edited field, and fences writes by revision.
+        const checked = evaluateSettings(configState.value, { [fieldKey]: thresholdDraft }, t)
+        if (!checked.ok) {
+          setThresholdNotice({ kind: 'error', text: checked.error, field: checked.badField ?? fieldKey })
+          return
+        }
+        if (checked.ops.length === 0) {
+          setThresholdEdit('')
+          setThresholdDraft('')
+          setThresholdNotice(null)
+          return
+        }
+        thresholdInFlight.current = true
+        setThresholdBusy(true)
+        try {
+          const accepted = await configController.mutate(checked.ops, configState.revision)
+          if (accepted === true) {
+            setThresholdEdit('')
+            setThresholdDraft('')
+            setThresholdNotice({ kind: 'ok', text: t('thresholdSaved') })
+          } else {
+            setThresholdNotice({ kind: 'error', text: t('settingsSaveRejected'), field: fieldKey })
+          }
+        } catch {
+          setThresholdNotice({ kind: 'error', text: t('settingsSaveFailed'), field: fieldKey })
+        } finally {
+          thresholdInFlight.current = false
+          setThresholdBusy(false)
+        }
+      }
+
+      const threshold = {
+        editKey: thresholdEdit,
+        draft: thresholdDraft,
+        busy: thresholdBusy,
+        canEdit: thresholdCanEdit,
+        hint: thresholdHint,
+        errorField: thresholdNotice?.kind === 'error' ? thresholdNotice.field : '',
+        onBegin: beginThresholdEdit,
+        onChange: updateThresholdDraft,
+        onCommit: saveThreshold,
+        onCancel: cancelThresholdEdit,
+      }
+
       const tokenCount = Math.max(0, Number(view?.tokenCount) || 0)
       const tokenLevel = knownLevel(view?.tokenLevel)
       const tokenMeta = showContext && tokenCount > 0 && tokenLevel !== 'low'
@@ -1040,12 +1201,12 @@ window.__ModuleLoader__.load({
             ),
             h(
               'div',
-              { className: 'dsh-handoff-status', style: { background: `color-mix(in srgb, ${accent} 9%, transparent)`, borderColor: `color-mix(in srgb, ${accent} 22%, transparent)` } },
-              h('span', { className: 'dsh-handoff-dot', style: { background: accent } }),
+              { className: 'dsh-handoff-status' },
+              h('span', { className: 'dsh-handoff-dot', style: { background: accent, color: accent } }),
               h(
                 'div',
                 { className: 'dsh-handoff-status-copy' },
-                h('strong', { style: { color: accent } }, statusLabel),
+                h('strong', null, statusLabel),
                 h('p', null, succeeded ? t('doneDesc') : levelDesc(t, level)),
               ),
             ),
@@ -1054,23 +1215,25 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'dsh-handoff-metrics' },
                 ...metrics.map((metric) =>
-                  h(MetricBar, { key: metric.id, id: metric.id, metric, view, t }),
+                  h(MetricBar, { key: metric.id, id: metric.id, metric, view, t, threshold }),
                 ),
+              ),
+            metrics.length > 0 &&
+              h('p', { className: 'dsh-handoff-threshold-hint' }, thresholdHint),
+            thresholdNotice &&
+              h(
+                'p',
+                {
+                  className: `dsh-handoff-threshold-notice dsh-handoff-threshold-${thresholdNotice.kind}`,
+                  role: thresholdNotice.kind === 'error' ? 'alert' : 'status',
+                  'aria-live': 'polite',
+                },
+                thresholdNotice.text,
               ),
             h(
               'details',
               { className: 'dsh-handoff-more' },
               h('summary', { className: 'dsh-handoff-more-summary' }, t('moreOptions')),
-              h(
-                'details',
-                { className: 'dsh-handoff-config' },
-                h(
-                  'summary',
-                  { className: 'dsh-handoff-more-summary dsh-handoff-config-summary' },
-                  t('thresholdsTitle'),
-                ),
-                h(PanelSettings, { getConfigForms, t }),
-              ),
               presets.length > 0 &&
               h(
                 'div',
@@ -1191,7 +1354,6 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'dsh-handoff-button dsh-handoff-button-primary',
-                  style: { background: accent },
                   onClick: canOpen ? openNewSession : requestHandoff,
                   disabled: canOpen ? false : inputActions === undefined || succeeded || pending,
                   title: inputActions === undefined ? t('unavailable') : undefined,
@@ -1342,17 +1504,30 @@ window.__ModuleLoader__.load({
       .dsh-handoff-pop {
         position: absolute;
         right: 0;
-        bottom: calc(100% + 6px);
+        bottom: calc(100% + 10px);
         left: auto;
-        width: min(340px, calc(100vw - 24px));
+        width: min(344px, calc(100vw - 24px));
         z-index: 40;
-        max-height: min(62vh, 560px);
+        max-height: min(74vh, 600px);
         overflow: auto;
+        box-sizing: border-box;
         padding: 14px;
-        border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.12));
-        border-radius: 12px;
-        background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-base, #fff));
-        box-shadow: 0 12px 32px rgba(0, 0, 0, .18);
+        border: 0.5px solid var(--dsw-alias-border-l2, rgba(0,0,0,.1));
+        border-radius: var(--dsw-radius-lg, 16px);
+        background: var(--dsw-menu-surface-fill, var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-base, #fff)));
+        -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, blur(28px) saturate(140%));
+        backdrop-filter: var(--dsw-menu-backdrop-filter, blur(28px) saturate(140%));
+        box-shadow: var(--dsw-elevation-prominent, 0 12px 32px rgba(0, 0, 0, .14));
+        scrollbar-width: thin;
+        animation: dsh-handoff-pop-in .18s cubic-bezier(.2, .8, .2, 1);
+      }
+      @keyframes dsh-handoff-pop-in {
+        from { opacity: 0; transform: translateY(6px) scale(.985); }
+        to { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .dsh-handoff-pop { animation: none; }
+        .dsh-handoff-fill, .dsh-handoff-more-summary::after { transition: none; }
       }
       .dsh-handoff-pop-head {
         display: flex;
@@ -1360,125 +1535,189 @@ window.__ModuleLoader__.load({
         align-items: center;
         gap: 12px;
         margin-bottom: 10px;
+        padding: 0 2px;
       }
-      .dsh-handoff-pop-title { font-size: 13px; }
+      .dsh-handoff-pop-title {
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 0;
+        line-height: 1.3;
+      }
       .dsh-handoff-icon-button {
-        width: 24px;
-        height: 24px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 26px;
+        height: 26px;
         border: 0;
-        border-radius: 6px;
+        border-radius: var(--dsw-radius-sm, 8px);
         background: transparent;
         color: var(--dsw-alias-label-secondary, rgba(0,0,0,.55));
         font-size: 18px;
         line-height: 1;
         cursor: pointer;
+        transition: background .16s ease, color .16s ease;
       }
-      .dsh-handoff-icon-button:hover { background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.05)); }
+      .dsh-handoff-icon-button:hover {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06));
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+      }
       .dsh-handoff-status {
         display: flex;
         align-items: flex-start;
-        gap: 9px;
-        padding: 9px 10px;
-        border: 1px solid;
-        border-radius: 9px;
+        gap: 10px;
+        padding: 10px 12px;
+        border: 0.5px solid var(--dsw-alias-border-l2, rgba(0,0,0,.1));
+        border-radius: var(--dsw-radius-md, 12px);
+        background: color-mix(in srgb, var(--dsw-alias-label-primary, #1a1a1a) 3.5%, transparent);
         margin-bottom: 12px;
       }
       .dsh-handoff-dot {
-        width: 8px;
-        height: 8px;
+        width: 7px;
+        height: 7px;
         border-radius: 999px;
-        margin-top: 4px;
+        margin-top: 5px;
         flex: 0 0 auto;
+        box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 16%, transparent);
       }
-      .dsh-handoff-status-copy { display: flex; flex-direction: column; gap: 3px; }
-      .dsh-handoff-status-copy strong { font-size: 12px; }
+      .dsh-handoff-status-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+      .dsh-handoff-status-copy strong {
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+        font-size: 12.5px;
+        font-weight: 600;
+        line-height: 1.35;
+      }
       .dsh-handoff-status-copy p {
         margin: 0;
         color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
         font-size: 11px;
         line-height: 1.5;
       }
-      .dsh-handoff-metrics { display: flex; flex-direction: column; gap: 9px; margin-bottom: 12px; }
+      .dsh-handoff-metrics {
+        display: flex;
+        flex-direction: column;
+        gap: 11px;
+        margin-bottom: 8px;
+        padding: 0 2px;
+      }
       .dsh-handoff-more {
-        margin-bottom: 12px;
-        padding-top: 8px;
-        border-top: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.1));
+        margin-bottom: 10px;
+        padding: 2px 0 0;
+        border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(0,0,0,.04));
       }
       .dsh-handoff-more-summary {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 8px;
-        min-height: 28px;
-        padding: 0 2px;
-        border-radius: 6px;
+        min-height: 32px;
+        padding: 0 6px;
+        border-radius: var(--dsw-radius-sm, 8px);
         color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
-        font-size: 11px;
+        font-size: 12px;
+        font-weight: 500;
         cursor: pointer;
         list-style: none;
         user-select: none;
+        transition: background .16s ease, color .16s ease;
       }
       .dsh-handoff-more-summary::-webkit-details-marker { display: none; }
-      .dsh-handoff-more-summary::after { content: '+'; font-size: 14px; line-height: 1; }
-      .dsh-handoff-more[open] > .dsh-handoff-more-summary::after { content: '−'; }
-      .dsh-handoff-more-summary:hover { background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.05)); }
+      .dsh-handoff-more-summary::after {
+        content: '';
+        flex: 0 0 auto;
+        width: 6px;
+        height: 6px;
+        margin-right: 2px;
+        border-right: 1.5px solid currentColor;
+        border-bottom: 1.5px solid currentColor;
+        transform: rotate(45deg) translate(-1px, -1px);
+        transition: transform .18s ease;
+      }
+      .dsh-handoff-more[open] > .dsh-handoff-more-summary::after {
+        transform: rotate(225deg) translate(-1px, -1px);
+      }
+      .dsh-handoff-more-summary:hover {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(38,49,72,.06));
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+      }
       .dsh-handoff-more-summary:focus-visible {
         outline: 2px solid var(--dsw-static-blue-500, #2563eb);
         outline-offset: 1px;
       }
-      .dsh-handoff-more[open] > .dsh-handoff-more-summary { margin-bottom: 10px; }
+      .dsh-handoff-more[open] > .dsh-handoff-more-summary { margin-bottom: 8px; }
       .dsh-handoff-more .dsh-handoff-prompt:last-child { margin-bottom: 0; }
-      .dsh-handoff-config {
-        margin-bottom: 12px;
-        padding-top: 8px;
-        border-top: 1px dashed var(--dsw-alias-border-l1, rgba(0,0,0,.1));
-      }
-      .dsh-handoff-config[open] > .dsh-handoff-config-summary { margin-bottom: 10px; }
-      .dsh-handoff-config[open] > .dsh-handoff-config-summary::after { content: '−'; }
-      .dsh-handoff-pop .dsh-handoff-settings { max-width: none; }
-      .dsh-handoff-pop .dsh-handoff-settings-grid {
-        grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
-        gap: 6px;
-      }
-      .dsh-handoff-pop .dsh-handoff-settings-group { margin-bottom: 10px; }
-      .dsh-handoff-pop .dsh-handoff-settings-legend { font-size: 11px; }
       .dsh-handoff-mode {
         display: flex;
-        align-items: center;
-        gap: 8px;
-        flex-wrap: wrap;
-        margin-bottom: 12px;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 5px;
+        margin-bottom: 8px;
+        padding: 8px 10px;
+        border: 0.5px solid var(--dsw-alias-border-l1, rgba(0,0,0,.04));
+        border-radius: var(--dsw-radius-md, 12px);
+        background: color-mix(in srgb, var(--dsw-alias-label-primary, #1a1a1a) 3%, transparent);
         font-size: 11px;
         color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
       }
-      .dsh-handoff-mode-label { display: inline-flex; align-items: center; gap: 6px; }
+      .dsh-handoff-mode-label {
+        display: flex;
+        flex-direction: column;
+        align-items: stretch;
+        gap: 5px;
+        min-width: 0;
+        font-size: 11px;
+        font-weight: 500;
+      }
       .dsh-handoff-mode-select {
-        min-height: 26px;
-        max-width: 190px;
-        padding: 0 6px;
-        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.14));
-        border-radius: 7px;
+        width: 100%;
+        min-height: 30px;
+        max-width: none;
+        box-sizing: border-box;
+        padding: 0 9px;
+        border: 0.5px solid var(--dsw-alias-border-l2, rgba(0,0,0,.1));
+        border-radius: var(--dsw-radius-sm, 8px);
         background: var(--dsw-alias-bg-layer-1, #fff);
         color: var(--dsw-alias-label-primary, #1a1a1a);
         font: inherit;
-        font-size: 11px;
-    }
-      .dsh-handoff-mode-hint { font-size: 10px; opacity: .75; }
+        font-size: 12px;
+      }
+      .dsh-handoff-mode-select:focus-visible {
+        outline: 2px solid var(--dsw-static-blue-500, #2563eb);
+        outline-offset: 1px;
+      }
+      .dsh-handoff-mode-hint { font-size: 10.5px; opacity: .72; line-height: 1.4; }
       .dsh-handoff-metric-head {
         display: flex;
         align-items: baseline;
         justify-content: space-between;
-        margin-bottom: 4px;
-        font-size: 11px;
+        gap: 12px;
+        margin-bottom: 6px;
+        font-size: 12px;
       }
-      .dsh-handoff-metric-label { color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65)); }
-      .dsh-handoff-metric-value strong { font-size: 11px; }
+      .dsh-handoff-metric-label {
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65));
+        font-weight: 500;
+        white-space: nowrap;
+      }
+      .dsh-handoff-metric-value {
+        display: inline-flex;
+        align-items: baseline;
+        justify-content: flex-end;
+        min-width: 0;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+      }
+      .dsh-handoff-metric-current { font-size: 12px; font-weight: 600; letter-spacing: 0; }
+      .dsh-handoff-metric-value strong { font-size: 12px; font-weight: 600; }
+      .dsh-handoff-metric-sep { color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.35)); }
       .dsh-handoff-metric-soft { color: var(--dsw-alias-label-secondary, rgba(0,0,0,.45)); }
       .dsh-handoff-metric-details {
         display: flex;
         flex-direction: column;
-        gap: 3px;
-        margin-top: 4px;
+        gap: 5px;
+        margin-top: 8px;
+        padding-top: 8px;
+        border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(0,0,0,.04));
       }
       .dsh-handoff-metric-detail {
         display: flex;
@@ -1486,9 +1725,9 @@ window.__ModuleLoader__.load({
         justify-content: space-between;
         gap: 8px;
         flex-wrap: wrap;
-        padding-left: 8px;
-        border-left: 2px solid var(--dsw-alias-border-l1, rgba(0,0,0,.12));
-        font-size: 10px;
+        padding-left: 0;
+        border-left: 0;
+        font-size: 11px;
         line-height: 1.45;
       }
       .dsh-handoff-metric-detail .dsh-handoff-metric-value {
@@ -1501,7 +1740,7 @@ window.__ModuleLoader__.load({
         position: relative;
         height: 5px;
         border-radius: 999px;
-        background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.08));
+        background: color-mix(in srgb, var(--dsw-alias-bg-layer-2, rgba(0,0,0,.08)) 78%, transparent);
         overflow: hidden;
       }
       .dsh-handoff-fill {
@@ -1510,21 +1749,109 @@ window.__ModuleLoader__.load({
         top: 0;
         bottom: 0;
         border-radius: 999px;
-        transition: width .18s ease, background .18s ease;
+        transition: width .28s cubic-bezier(.2, .8, .2, 1), background .18s ease;
       }
       .dsh-handoff-marker {
         position: absolute;
-        top: -2px;
-        bottom: -2px;
+        top: 0;
+        bottom: 0;
         width: 1px;
-        background: var(--dsw-alias-label-secondary, rgba(0,0,0,.35));
-        opacity: .6;
+        background: color-mix(in srgb, var(--dsw-alias-label-primary, #000) 28%, transparent);
+        opacity: .7;
+      }
+      .dsh-handoff-threshold-hint {
+        margin: -1px 2px 10px;
+        color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45));
+        font-size: 10.5px;
+        line-height: 1.5;
+      }
+      .dsh-handoff-threshold-notice {
+        margin: -4px 0 12px;
+        padding: 7px 10px;
+        border-radius: 9px;
+        font-size: 11px;
+        line-height: 1.5;
+        overflow-wrap: anywhere;
+      }
+      .dsh-handoff-threshold-ok {
+        border: 1px solid color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 28%, transparent);
+        background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 8%, transparent);
+        color: var(--dsw-alias-state-success-primary, #16a34a);
+      }
+      .dsh-handoff-threshold-error {
+        border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 30%, transparent);
+        background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 7%, transparent);
+        color: var(--dsw-alias-state-error-primary, #dc2626);
+      }
+      .dsh-handoff-threshold-trigger {
+        display: inline-flex;
+        align-items: baseline;
+        margin: 0;
+        padding: 1px 4px;
+        border: 0;
+        border-bottom: 1px dashed color-mix(in srgb, currentColor 42%, transparent);
+        border-radius: 5px 5px 3px 3px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        font-variant-numeric: tabular-nums;
+        line-height: 1.35;
+        cursor: pointer;
+        transition: background .15s ease, border-color .15s ease, color .15s ease;
+      }
+      .dsh-handoff-metric-head .dsh-handoff-threshold-trigger {
+        color: var(--dsw-alias-label-secondary, rgba(0,0,0,.62));
+      }
+      .dsh-handoff-threshold-trigger:hover:not(:disabled) {
+        background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.05));
+        border-bottom-color: currentColor;
+      }
+      .dsh-handoff-metric-head .dsh-handoff-threshold-trigger:hover:not(:disabled) {
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+      }
+      .dsh-handoff-threshold-trigger:disabled {
+        opacity: .55;
+        border-bottom-color: transparent;
+        cursor: default;
+      }
+      .dsh-handoff-threshold-trigger:focus-visible {
+        outline: 2px solid var(--dsw-static-blue-500, #2563eb);
+        outline-offset: 1px;
+      }
+      .dsh-handoff-threshold-editor {
+        display: inline-flex;
+        align-items: baseline;
+        gap: 4px;
+      }
+      .dsh-handoff-threshold-input {
+        width: 58px;
+        height: 24px;
+        box-sizing: border-box;
+        padding: 0 5px;
+        border: 1px solid var(--dsw-static-blue-500, #2563eb);
+        border-radius: 6px;
+        background: var(--dsw-alias-bg-layer-1, #fff);
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+        font: inherit;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+        outline: 3px solid color-mix(in srgb, var(--dsw-static-blue-500, #2563eb) 16%, transparent);
+      }
+      .dsh-handoff-threshold-input[data-threshold="contextTokensSoft"] { width: 88px; }
+      .dsh-handoff-threshold-input[aria-invalid="true"] {
+        border-color: var(--dsw-alias-state-error-primary, #dc2626);
+        outline-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 16%, transparent);
+      }
+      .dsh-handoff-threshold-unit {
+        color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.45));
+        font-size: 10px;
       }
       .dsh-handoff-prompt {
-        margin-bottom: 10px;
-        padding: 9px 10px;
-        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.1));
-        border-radius: 9px;
+        margin-bottom: 8px;
+        padding: 11px 12px;
+        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.08));
+        border-radius: 12px;
+        background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #fff) 40%, transparent);
       }
       .dsh-handoff-prompt-head {
         display: flex;
@@ -1532,14 +1859,14 @@ window.__ModuleLoader__.load({
         justify-content: space-between;
         gap: 8px;
       }
-      .dsh-handoff-prompt-head strong { font-size: 11px; }
+      .dsh-handoff-prompt-head strong { font-size: 12px; font-weight: 600; }
       .dsh-handoff-link {
         padding: 0 2px;
         border: 0;
         background: transparent;
         color: var(--dsw-static-blue-500, #2563eb);
         font: inherit;
-        font-size: 11px;
+        font-size: 11.5px;
         cursor: pointer;
       }
       .dsh-handoff-link:hover { text-decoration: underline; }
@@ -1550,10 +1877,10 @@ window.__ModuleLoader__.load({
         outline-offset: 1px;
       }
       .dsh-handoff-prompt-current {
-        margin: 4px 0 0;
+        margin: 5px 0 0;
         color: var(--dsw-alias-label-secondary, rgba(0,0,0,.6));
-        font-size: 10px;
-        line-height: 1.5;
+        font-size: 11px;
+        line-height: 1.55;
       }
       .dsh-handoff-prompt-editor { display: flex; flex-direction: column; gap: 6px; margin-top: 7px; }
       .dsh-handoff-prompt-input {
@@ -1561,13 +1888,13 @@ window.__ModuleLoader__.load({
         box-sizing: border-box;
         min-height: 84px;
         max-height: 200px;
-        padding: 7px 8px;
+        padding: 8px 9px;
         border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.16));
-        border-radius: 7px;
+        border-radius: 9px;
         background: var(--dsw-alias-bg-layer-1, #fff);
         color: var(--dsw-alias-label-primary, #1a1a1a);
         font: inherit;
-        font-size: 11px;
+        font-size: 12px;
         line-height: 1.5;
         resize: vertical;
       }
@@ -1578,7 +1905,7 @@ window.__ModuleLoader__.load({
       .dsh-handoff-prompt-hint {
         margin: 0;
         color: var(--dsw-alias-label-secondary, rgba(0,0,0,.55));
-        font-size: 10px;
+        font-size: 10.5px;
         line-height: 1.5;
       }
       .dsh-handoff-prompt-actions {
@@ -1587,31 +1914,46 @@ window.__ModuleLoader__.load({
         justify-content: space-between;
         gap: 8px;
       }
-      .dsh-handoff-actions { display: flex; justify-content: flex-end; gap: 8px; }
+      .dsh-handoff-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 2px;
+        padding-top: 10px;
+        border-top: 0.5px solid var(--dsw-alias-border-l1, rgba(0,0,0,.04));
+      }
       .dsh-handoff-button {
-        min-height: 30px;
+        min-height: 32px;
         padding: 0 12px;
-        border-radius: 8px;
+        border-radius: var(--dsw-radius-sm, 8px);
         font: inherit;
         font-size: 12px;
+        font-weight: 500;
+        letter-spacing: 0;
         cursor: pointer;
+        transition: transform .12s ease, background .16s ease, color .16s ease;
       }
+      .dsh-handoff-button:active:not(:disabled) { transform: translateY(1px); }
       .dsh-handoff-button:disabled { opacity: .5; cursor: default; }
       .dsh-handoff-button:focus-visible {
         outline: 2px solid var(--dsw-static-blue-500, #2563eb);
-        outline-offset: 1px;
+        outline-offset: 2px;
       }
       .dsh-handoff-button-secondary {
-        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.12));
+        border: 0.5px solid var(--dsw-alias-border-l3, rgba(0,0,0,.12));
         background: transparent;
         color: var(--dsw-alias-label-primary, #1a1a1a);
       }
       .dsh-handoff-button-secondary:hover { background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.04)); }
       .dsh-handoff-button-primary {
         border: 1px solid transparent;
-        color: #fff;
+        background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-label-primary, #1f2329));
+        color: var(--dsw-alias-label-primary-foreground, #fff);
+        box-shadow: none;
       }
-      .dsh-handoff-button-primary:hover { filter: brightness(1.05); }
+      .dsh-handoff-button-primary:hover {
+        background: var(--dsw-alias-button-primary-hover, var(--dsw-alias-interactive-bg-active, #e5e7eb));
+      }
       .dsh-handoff-settings {
         min-width: 0;
         max-width: 760px;
@@ -1723,7 +2065,7 @@ window.__ModuleLoader__.load({
       // Only the slot registry is required. locale, uiWorkspace and sessions are
       // read defensively so a newer Web shell that renames one cannot stop the
       // strip from mounting.
-      inject: ['slots'],
+      inject: ['slots', 'configForms'],
       apply(ctx) {
         const locale = serviceOf(ctx, 'locale')
         const translate = locale?.bind?.('session-handoff')

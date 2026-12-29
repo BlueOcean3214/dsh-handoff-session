@@ -101,6 +101,9 @@ const moduleFace = loaded.factory((specifier) => {
 if (!Array.isArray(moduleFace.inject) || !moduleFace.inject.includes('slots')) {
   throw new Error('client module must inject slots')
 }
+if (!moduleFace.inject.includes('configForms')) {
+  throw new Error('client module must inject configForms so the panel shares plugin settings')
+}
 
 let registration
 let settingsRegistration
@@ -412,19 +415,23 @@ if (summary?.type !== 'summary' || summary.props.children !== '更多选项') th
 if (countClass(morePanel, 'dsh-handoff-mode-select') !== 2) throw new Error('mode and model pickers must be inside More options')
 if (countClass(morePanel, 'dsh-handoff-prompt') !== 1) throw new Error('prompt editor must be inside More options')
 if (countClass(morePanel, 'dsh-handoff-actions') !== 0) throw new Error('handoff actions must stay outside More options')
-const configPanels = findAllByClass(morePanel, 'dsh-handoff-config')
-if (configPanels.length !== 1 || configPanels[0].type !== 'details') {
-  throw new Error('More options must contain one nested details for handoff thresholds')
+if (countClass(morePanel, 'dsh-handoff-config') !== 0) {
+  throw new Error('panel must not contain a separate thresholds disclosure')
 }
-const configSummary = findAllByClass(configPanels[0], 'dsh-handoff-config-summary')[0]
-if (configSummary?.type !== 'summary' || configSummary.props.children !== '交接阈值') {
-  throw new Error('thresholds details must use a native summary labeled 交接阈值')
+if (countClass(simplified, 'dsh-handoff-settings') !== 0) {
+  throw new Error('panel must not embed the full 13-field settings form')
 }
-if (countClass(configPanels[0], 'dsh-handoff-settings') !== 1) {
-  throw new Error('threshold form must live inside the panel thresholds details')
+const simplifiedTriggers = findAllByClass(simplified, 'dsh-handoff-threshold-trigger')
+if (simplifiedTriggers.length !== 3) {
+  throw new Error('panel must expose inline threshold triggers, got ' + simplifiedTriggers.length)
 }
-if (!JSON.stringify(configPanels[0]).includes('当前无法读取插件配置。')) {
-  throw new Error('panel thresholds form must explain when configForms is unavailable')
+for (const control of simplifiedTriggers) {
+  if (control.type !== 'button' || control.props.disabled !== true) {
+    throw new Error('inline thresholds must be disabled buttons when configForms is unavailable')
+  }
+}
+if (!settingsText(simplified).includes('当前无法读取插件配置。')) {
+  throw new Error('panel must explain when configForms is unavailable')
 }
 if (findPrimary(simplified) === undefined) throw new Error('primary handoff action must stay directly visible')
 if (countClass(simplified, 'dsh-handoff-metrics') !== 1) throw new Error('health metrics must stay directly visible')
@@ -490,13 +497,15 @@ const tokenRows = findAllByClass(tokenDriven, 'dsh-handoff-metric-token')
 if (tokenRows.length !== 1) throw new Error('Token pressure must render its own detail row')
 const tokenRow = tokenRows[0]
 const tokenRowValue = tokenRow.props.children[1]
-if (tokenRowValue.props.children !== '1.1M / 1M') throw new Error('Token row must show current / recommended threshold: ' + String(tokenRowValue.props.children))
+if (tokenRowValue.props.children[0].props.children !== '1.1M') throw new Error('Token row must show the current count')
+const tokenThresholdTrigger = tokenRowValue.props.children[2]
+if (tokenThresholdTrigger?.type !== 'button' || tokenThresholdTrigger.props.className !== 'dsh-handoff-threshold-trigger' || tokenThresholdTrigger.props.children !== '1M') throw new Error('Token row must expose the recommended threshold as an inline trigger')
 if (tokenRowValue.props.style.color !== AMBER) throw new Error('Token row must be amber when it alone recommends handoff')
 if (tokenRow.props.title !== 'Token 阈值：留意 480k · 建议 1M · 尽快 1.6M') throw new Error('Token row tooltip must explain all three thresholds: ' + String(tokenRow.props.title))
 const contextBar = findAllByClass(tokenDriven, 'dsh-handoff-metric')[2]
 const contextHead = findAllByClass(contextBar, 'dsh-handoff-metric-head')[0]
 if (contextHead.props.children[1].props.children[0].props.children !== '10%') throw new Error('context row must keep showing the raw ratio')
-if (contextHead.props.children[1].props.children[1].props.children !== ' / 60%') throw new Error('context row must keep showing the percentage threshold')
+if (contextHead.props.children[1].props.children[2].props.children !== '60%' || contextHead.props.children[1].props.children[2].type !== 'button') throw new Error('context row must show the percentage threshold as an inline trigger')
 const tokenDrivenBar = findBar(tokenDriven)
 if (!String(tokenDrivenBar.props.title).includes('上下文 10%') || !String(tokenDrivenBar.props.title).includes('Token 1.1M')) throw new Error('dock tooltip must state both ratio and Token pressure: ' + String(tokenDrivenBar.props.title))
 if (!String(tokenDrivenBar.props['aria-label']).includes('Token 1.1M')) throw new Error('dock aria-label must include Token pressure')
@@ -519,7 +528,7 @@ const effectiveRows = findAllByClass(coldBoosted, 'dsh-handoff-metric-effective'
 if (effectiveRows.length !== 1) throw new Error('cold-cache boost must render an effective-context row')
 if (effectiveRows[0].props.children[1].props.children !== '62%' || effectiveRows[0].props.children[1].props.style.color !== AMBER) throw new Error('effective context row must show 62% in amber')
 const lowTokenRow = findAllByClass(coldBoosted, 'dsh-handoff-metric-token')[0]
-if (lowTokenRow.props.children[1].props.children !== '200k / 1M' || lowTokenRow.props.children[1].props.style.color !== GREEN) throw new Error('healthy Token row must stay green while below its watch threshold')
+if (lowTokenRow.props.children[1].props.children[0].props.children !== '200k' || lowTokenRow.props.children[1].props.children[2].props.children !== '1M' || lowTokenRow.props.children[1].props.style.color !== GREEN) throw new Error('healthy Token row must stay green while below its watch threshold')
 const coldBar = findBar(coldBoosted)
 if (!String(coldBar.props.title).includes('上下文 10%') || !String(coldBar.props.title).includes('有效上下文 62%') || String(coldBar.props.title).includes('Token 200k')) throw new Error('dock tooltip must explain the cold-cache boost and omit non-pressuring Token counts: ' + String(coldBar.props.title))
 
@@ -664,7 +673,7 @@ const settingsCss = String(settingsStyleNode?.props?.children ?? '')
 for (const needle of ['auto-fit', 'flex-wrap: wrap', 'overflow-wrap: anywhere', 'dsh-handoff-settings-input:focus-visible']) {
   if (!settingsCss.includes(needle)) throw new Error('settings CSS missing responsive/accessibility rule: ' + needle)
 }
-if (countClass(simplified, 'dsh-handoff-settings') !== 1) throw new Error('health panel must expose exactly one threshold settings form')
+if (countClass(simplified, 'dsh-handoff-settings') !== 0) throw new Error('health panel must not expose the full settings form')
 
 // Save converts percent back to ratio and only sends changed fields with the
 // snapshot's revision as the stale-write fence.
@@ -783,9 +792,11 @@ if (!settingsText(resetRejectedTree).includes(zhDict.settingsResetRejected)) thr
 if (settingsById(resetRejectedTree, 'dsh-handoff-config-turnsSoft').props.value !== '55') throw new Error('refused reset must keep the draft')
 if (findAllByClass(resetRejectedTree, 'dsh-handoff-settings-reset')[0].props.disabled !== false) throw new Error('refused reset must leave reset available')
 
-// ---- Threshold editing inside the composer panel ----------------------------
-// The panel obtains the shared ConfigFormController from Client's optional
-// `configForms` service, subscribes to it, and reuses the same validated form.
+// ---- Inline threshold editing inside the composer panel ----------------------
+// The panel no longer embeds the 13-field settings form. It subscribes to the
+// shared ConfigFormController and turns the four displayed denominators into
+// in-place inputs. The plugin settings page keeps the full grouped form; both
+// read and write the same controller/snapshot.
 {
   let panelSnapshot = {
     status: 'ready',
@@ -799,6 +810,8 @@ if (findAllByClass(resetRejectedTree, 'dsh-handoff-settings-reset')[0].props.dis
   const panelListeners = new Set()
   let panelSubscribes = 0
   let panelGets = 0
+  let acceptPanel = true
+  let failPanel = false
   const controller = {
     getSnapshot() { return panelSnapshot },
     subscribe(listener) {
@@ -808,6 +821,8 @@ if (findAllByClass(resetRejectedTree, 'dsh-handoff-settings-reset')[0].props.dis
     },
     async mutate(ops, revision) {
       panelCalls.push({ ops, revision })
+      if (failPanel) throw new Error('transport failure')
+      if (!acceptPanel) return false
       const value = { ...panelSnapshot.value }
       for (const op of ops) {
         if (op.op === 'set') value[op.path[0]] = op.value
@@ -821,7 +836,7 @@ if (findAllByClass(resetRejectedTree, 'dsh-handoff-settings-reset')[0].props.dis
   const configForms = {
     get(key) {
       panelGets += 1
-      if (key !== 'dsh-handoff-session#session-handoff') throw new Error('unexpected config form key: ' + String(key))
+      if (key !== 'session-handoff') throw new Error('unexpected config form namespace: ' + String(key))
       return controller
     },
   }
@@ -829,63 +844,182 @@ if (findAllByClass(resetRejectedTree, 'dsh-handoff-settings-reset')[0].props.dis
   ctx.get = (name) => (name === 'configForms' ? configForms : (typeof previousGet === 'function' ? previousGet(name) : undefined))
   try {
     const bucket = { index: 0, values: { 0: true } }
-    const renderPanel = () => {
+    const renderPanel = (extra = {}) => {
       statefulBucket = bucket
       bucket.index = 0
       try {
-        return render({})
+        return render({ useProjection: () => tokenDrivenView, ...extra })
       } finally {
         statefulBucket = null
       }
+    }
+    const trigger = (tree, fieldKey) =>
+      findAllByClass(tree, 'dsh-handoff-threshold-trigger').find((node) => node.props['data-threshold'] === fieldKey)
+    const input = (tree, fieldKey) => settingsById(tree, 'dsh-handoff-panel-threshold-' + fieldKey)
+    const edit = (tree, fieldKey, value) => {
+      const inline = input(tree, fieldKey)
+      if (inline === undefined) throw new Error('missing inline input: ' + fieldKey)
+      inline.props.onChange({ target: { value } })
+      return renderPanel()
     }
 
     let tree = renderPanel()
     if (countClass(tree, 'dsh-handoff-pop') !== 1) throw new Error('panel threshold test must render the open popover')
     if (panelGets < 1) throw new Error('panel must request the shared config form controller')
     if (panelSubscribes < 1) throw new Error('panel must subscribe to config form updates')
-    const panelInputs = findAllByClass(tree, 'dsh-handoff-settings-input')
-    if (panelInputs.length !== 13) throw new Error(`panel thresholds form must cover all 13 fields, got ${panelInputs.length}`)
-    for (const input of panelInputs) {
-      if (!String(input.props.id).startsWith('dsh-handoff-panel-config-')) throw new Error('panel input id missing panel prefix: ' + String(input.props.id))
+    if (countClass(tree, 'dsh-handoff-settings') !== 0) throw new Error('panel must not embed the full settings form')
+    if (countClass(tree, 'dsh-handoff-config') !== 0) throw new Error('panel must not contain a separate thresholds disclosure')
+    const triggers = findAllByClass(tree, 'dsh-handoff-threshold-trigger')
+    if (triggers.length !== 4) throw new Error('panel must expose four inline threshold triggers, got ' + triggers.length)
+    for (const [fieldKey, expected] of Object.entries({ turnsSoft: '20', stepsSoft: '500', contextSoft: '60%', contextTokensSoft: '1M' })) {
+      const control = trigger(tree, fieldKey)
+      if (control?.type !== 'button' || control.props.disabled !== false) throw new Error('threshold trigger missing or disabled: ' + fieldKey)
+      if (control.props.children !== expected) throw new Error('threshold trigger for ' + fieldKey + ' showed ' + String(control.props.children))
     }
-    const softField = settingsById(tree, 'dsh-handoff-panel-config-contextTokensSoft')
-    if (softField?.props.value !== '1000000') throw new Error('panel must seed token thresholds from the shared config, got ' + String(softField?.props.value))
-    if (settingsById(tree, 'dsh-handoff-config-contextTokensSoft') !== undefined) throw new Error('panel inputs must not reuse the plugin page DOM ids')
-    if (settingsById(tree, 'dsh-handoff-panel-config-contextSoft')?.props.value !== '60') throw new Error('panel must show context ratios as percentages')
+    if (countClass(tree, 'dsh-handoff-metric-soft') !== 0) throw new Error('static denominators must be replaced by inline triggers')
+    if (!settingsText(tree).includes(zhDict.thresholdEditHint)) throw new Error('panel must explain inline editing')
 
-    softField.props.onChange({ target: { value: '900000' } })
+    // 1. Turns: click the denominator → input seeded from shared config → blur saves one field.
+    trigger(tree, 'turnsSoft').props.onClick()
     tree = renderPanel()
-    let saveButton = findAllByClass(tree, 'dsh-handoff-settings-save')[0]
-    if (saveButton.props.disabled !== false) throw new Error('panel save must enable after a valid edit')
-    await saveButton.props.onClick()
+    let inline = input(tree, 'turnsSoft')
+    if (inline?.type !== 'input' || inline.props.type !== 'number' || inline.props.value !== '20') {
+      throw new Error('turns denominator must become a number input seeded from config, got ' + String(inline?.props?.value))
+    }
+    if (inline.props.autoFocus !== true) throw new Error('inline threshold input must focus itself')
+    if (countClass(tree, 'dsh-handoff-settings') !== 0) throw new Error('editing must not open the old settings form')
+    tree = edit(tree, 'turnsSoft', '25')
+    await input(tree, 'turnsSoft').props.onBlur()
     tree = renderPanel()
-    const expectedOps = [{ op: 'set', path: ['contextTokensSoft'], value: 900000 }]
-    if (panelCalls.length !== 1) throw new Error('panel save must call mutate exactly once')
-    if (JSON.stringify(panelCalls[0].ops) !== JSON.stringify(expectedOps)) throw new Error('unexpected panel save ops: ' + JSON.stringify(panelCalls[0].ops))
-    if (panelCalls[0].revision !== 11) throw new Error('panel save must pass the shared snapshot revision')
-    if (settingsById(tree, 'dsh-handoff-panel-config-contextTokensSoft')?.props.value !== '900000') throw new Error('panel must keep the saved value visible')
-    if (!settingsText(tree).includes(zhDict.settingsSaved)) throw new Error('panel save must confirm success')
+    if (panelCalls.length !== 1) throw new Error('turns blur must call mutate exactly once')
+    if (JSON.stringify(panelCalls[0].ops) !== JSON.stringify([{ op: 'set', path: ['turnsSoft'], value: 25 }])) {
+      throw new Error('unexpected turns inline save ops: ' + JSON.stringify(panelCalls[0].ops))
+    }
+    if (panelCalls[0].revision !== 11) throw new Error('inline save must pass the shared snapshot revision')
+    if (input(tree, 'turnsSoft') !== undefined) throw new Error('accepted inline edit must close its input')
+    if (!settingsText(tree).includes(zhDict.thresholdSaved)) throw new Error('inline save must confirm success')
 
-    // The same validation runs inside the panel: Watch must stay ≤ Recommended.
-    settingsById(tree, 'dsh-handoff-panel-config-contextTokensWatch').props.onChange({ target: { value: '1000000' } })
+    // 2. Context ratio: percent in the UI, ratio on the wire, Enter commits.
+    trigger(tree, 'contextSoft').props.onClick()
     tree = renderPanel()
-    if (findAllByClass(tree, 'dsh-handoff-settings-save')[0].props.disabled !== true) throw new Error('invalid panel draft must disable save')
-    if (!settingsText(tree).includes('留意 ≤ 建议交接 ≤ 尽快交接')) throw new Error('panel must surface ordering validation')
-    if (panelCalls.length !== 1) throw new Error('invalid panel draft must not call mutate')
+    inline = input(tree, 'contextSoft')
+    if (inline?.props.value !== '60') throw new Error('context inline input must seed as integer percent, got ' + String(inline?.props?.value))
+    tree = edit(tree, 'contextSoft', '55')
+    let prevented = false
+    await input(tree, 'contextSoft').props.onKeyDown({
+      key: 'Enter',
+      preventDefault() { prevented = true },
+      stopPropagation() {},
+    })
+    tree = renderPanel()
+    if (!prevented) throw new Error('Enter in threshold input must prevent form submission')
+    if (panelCalls.length !== 2) throw new Error('turns + context must produce two mutate calls')
+    if (JSON.stringify(panelCalls[1].ops) !== JSON.stringify([{ op: 'set', path: ['contextSoft'], value: 0.55 }])) {
+      throw new Error('unexpected context inline save ops: ' + JSON.stringify(panelCalls[1].ops))
+    }
+    if (panelCalls[1].revision !== 12) throw new Error('context save must use the revision refreshed by the first save')
+    if (panelSnapshot.value.contextSoft !== 0.55 || input(tree, 'contextSoft') !== undefined) throw new Error('context save must update config and close the input')
 
-    await findAllByClass(tree, 'dsh-handoff-settings-reset')[0].props.onClick()
+    // 3. Token count: raw integer input, formatted denominator, blur commits.
+    trigger(tree, 'contextTokensSoft').props.onClick()
     tree = renderPanel()
-    if (panelCalls.length !== 2) throw new Error('panel reset must call mutate exactly once')
-    if (panelCalls[1].ops.length !== SETTINGS_KEYS.length) throw new Error('panel reset must unset all threshold fields')
-    if (panelCalls[1].revision !== 12) throw new Error('panel reset must pass the latest revision')
-    if (settingsById(tree, 'dsh-handoff-panel-config-contextTokensSoft')?.props.value !== '1000000') throw new Error('panel reset must restore the 1M default')
-    if (settingsById(tree, 'dsh-handoff-panel-config-contextTokensWatch')?.props.value !== '480000') throw new Error('panel reset must restore the 480k watch default')
-    if (!settingsText(tree).includes(zhDict.settingsResetDone)) throw new Error('panel reset must confirm success')
+    inline = input(tree, 'contextTokensSoft')
+    if (inline?.props.value !== '1000000') throw new Error('token inline input must seed with the raw token count, got ' + String(inline?.props?.value))
+    tree = edit(tree, 'contextTokensSoft', '900000')
+    await input(tree, 'contextTokensSoft').props.onBlur()
+    tree = renderPanel()
+    if (panelCalls.length !== 3) throw new Error('token blur must call mutate exactly once')
+    if (JSON.stringify(panelCalls[2].ops) !== JSON.stringify([{ op: 'set', path: ['contextTokensSoft'], value: 900000 }])) {
+      throw new Error('unexpected token inline save ops: ' + JSON.stringify(panelCalls[2].ops))
+    }
+    if (panelCalls[2].revision !== 13 || panelSnapshot.value.contextTokensSoft !== 900000) throw new Error('token save must use the latest revision and update shared config')
+
+    // 4. Invalid ordering: stays inline, explains the rule, sends nothing; Esc discards.
+    trigger(tree, 'stepsSoft').props.onClick()
+    tree = renderPanel()
+    if (input(tree, 'stepsSoft')?.props.value !== '500') throw new Error('steps inline input must seed from config')
+    tree = edit(tree, 'stepsSoft', '200')
+    await input(tree, 'stepsSoft').props.onBlur()
+    tree = renderPanel()
+    if (panelCalls.length !== 3) throw new Error('invalid inline threshold must not call mutate')
+    if (!settingsText(tree).includes('留意 ≤ 建议交接 ≤ 尽快交接')) throw new Error('inline ordering error must explain the rule')
+    if (!hasRole(tree, 'alert')) throw new Error('inline validation must use role=alert')
+    inline = input(tree, 'stepsSoft')
+    if (inline?.props.value !== '200' || inline.props['aria-invalid'] !== 'true') throw new Error('invalid inline draft must stay visible and marked invalid')
+    inline.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+    tree = renderPanel()
+    if (input(tree, 'stepsSoft') !== undefined) throw new Error('Escape must close the inline editor')
+    if (trigger(tree, 'stepsSoft')?.props.children !== '500') throw new Error('Escape must discard the invalid draft')
+    if (!settingsText(tree).includes(zhDict.thresholdEditHint)) throw new Error('Escape must clear the validation message')
+
+    // 5. Host refusal keeps the draft in place; retrying Enter saves against the same revision.
+    acceptPanel = false
+    trigger(tree, 'contextSoft').props.onClick()
+    tree = renderPanel()
+    tree = edit(tree, 'contextSoft', '50')
+    await input(tree, 'contextSoft').props.onBlur()
+    tree = renderPanel()
+    if (panelCalls.length !== 4) throw new Error('refused inline save must call mutate once')
+    inline = input(tree, 'contextSoft')
+    if (inline?.props.value !== '50') throw new Error('refused inline save must keep the draft')
+    if (!settingsText(tree).includes(zhDict.settingsSaveRejected)) throw new Error('refused inline save must explain the refusal')
+    if (inline.props['aria-invalid'] !== 'true') throw new Error('refused inline save must mark the input invalid')
+    acceptPanel = true
+    await inline.props.onKeyDown({ key: 'Enter', preventDefault() {}, stopPropagation() {} })
+    tree = renderPanel()
+    if (panelCalls.length !== 5) throw new Error('retrying a refused inline save must call mutate again')
+    if (panelCalls[4].revision !== panelCalls[3].revision) throw new Error('refused write must not advance the revision fence')
+    if (JSON.stringify(panelCalls[4].ops) !== JSON.stringify([{ op: 'set', path: ['contextSoft'], value: 0.5 }])) throw new Error('retry must send the same single-field op')
+    if (input(tree, 'contextSoft') !== undefined) throw new Error('retried inline save must close after acceptance')
+
+    // 6. Transport failure is caught and keeps the input open too.
+    failPanel = true
+    trigger(tree, 'turnsSoft').props.onClick()
+    tree = renderPanel()
+    tree = edit(tree, 'turnsSoft', '22')
+    await input(tree, 'turnsSoft').props.onBlur()
+    tree = renderPanel()
+    if (panelCalls.length !== 6) throw new Error('failed inline save must call mutate once')
+    inline = input(tree, 'turnsSoft')
+    if (inline?.props.value !== '22') throw new Error('failed inline save must keep the draft')
+    if (!settingsText(tree).includes(zhDict.settingsSaveFailed)) throw new Error('failed inline save must report the failure')
+    failPanel = false
+    inline.props.onKeyDown({ key: 'Escape', preventDefault() {}, stopPropagation() {} })
+    tree = renderPanel()
+
+    // 7. The plugin settings page reads the same shared snapshot the panel wrote.
+    const sharedPage = renderSettingsRaw({
+      form: {
+        state: panelSnapshot,
+        mutate: (ops, revision) => controller.mutate(ops, revision),
+      },
+    })
+    for (const [fieldKey, expected] of Object.entries({ turnsSoft: '25', stepsSoft: '500', contextSoft: '50', contextTokensSoft: '900000' })) {
+      const pageInput = settingsById(sharedPage, 'dsh-handoff-config-' + fieldKey)
+      if (pageInput?.props.value !== expected) {
+        throw new Error('plugin settings page must reflect inline panel edit for ' + fieldKey + ', got ' + String(pageInput?.props?.value))
+      }
+    }
+
+    // 8. Read-only and loading snapshots disable the denominators with a clear hint.
+    panelSnapshot = { ...panelSnapshot, writable: false }
+    tree = renderPanel()
+    for (const control of findAllByClass(tree, 'dsh-handoff-threshold-trigger')) {
+      if (control.props.disabled !== true) throw new Error('read-only config must disable inline thresholds')
+    }
+    if (!settingsText(tree).includes(zhDict.settingsReadOnly)) throw new Error('read-only config must explain why inline editing is disabled')
+    panelSnapshot = { ...panelSnapshot, status: 'loading' }
+    tree = renderPanel()
+    if (!settingsText(tree).includes(zhDict.settingsLoading)) throw new Error('loading config must show the loading hint')
+    for (const control of findAllByClass(tree, 'dsh-handoff-threshold-trigger')) {
+      if (control.props.disabled !== true) throw new Error('loading config must disable inline thresholds')
+    }
   } finally {
     if (previousGet === undefined) delete ctx.get
     else ctx.get = previousGet
   }
 }
+
 
 // A shell without the row-config slot still loads the composer dock.
 let fallbackDock
